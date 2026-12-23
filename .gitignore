@@ -1,0 +1,27 @@
+# dependencies / builds
+backend/.venv/
+backend/__pycache__/
+**/__pycache__/
+*.pyc
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+.pytest_cache/
+.logs/
+
+# local secrets
+.env
+.env.*
+!.env.example
+
+# editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
+
+# deployment artifacts
+guatian-deploy/
+guatian-deploy.zip
+guatian-deploy.tar

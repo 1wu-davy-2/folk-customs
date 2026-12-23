@@ -1,0 +1,1262 @@
+from __future__ import annotations
+
+from datetime import timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event, func, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.bootstrap import ensure_admin
+from app.database import Base, get_db
+from app.emailer import render_email_html
+from app.main import app
+from app.models import (
+    BotUser,
+    Comment,
+    EmailCode,
+    Post,
+    PostLike,
+    RefreshToken,
+    User,
+    utcnow,
+)
+from app.security import hash_refresh_token
+
+OUTBOX: list[dict[str, str]] = []
+
+PHONE_COUNTER = {"n": 10000001}
+
+
+def _next_phone() -> str:
+    PHONE_COUNTER["n"] += 1
+    return f"139{PHONE_COUNTER['n']:08d}"
+
+
+@pytest.fixture()
+def client(monkeypatch):
+    OUTBOX.clear()
+    # Never start the background bot scheduler inside tests; bot tests call
+    # bots.py functions directly against the in-memory SQLite session.
+    monkeypatch.setenv("BOT_ENABLED", "false")
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _enable_foreign_keys(dbapi_connection, connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(bind=engine)
+    TestingSession = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    with TestingSession() as db:
+        ensure_admin(db)
+        db.commit()
+
+    def override_get_db():
+        db = TestingSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    def fake_send_verification_email(*, to_email: str, username: str, code: str, purpose: str):
+        OUTBOX.append(
+            {
+                "to_email": to_email,
+                "username": username,
+                "code": code,
+                "purpose": purpose,
+            }
+        )
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.state.testing_session = TestingSession
+    monkeypatch.setattr("app.routers.auth.send_verification_email", fake_send_verification_email)
+    with TestClient(app) as test_client:
+        yield test_client
+    app.dependency_overrides.clear()
+    engine.dispose()
+
+
+def register(
+    client: TestClient,
+    username: str,
+    email: str,
+    password: str = "password123",
+    phone: str | None = None,
+):
+    return client.post(
+        "/api/auth/register",
+        json={"username": username, "email": email, "phone": phone or _next_phone(), "password": password},
+    )
+
+
+def latest_code(email: str, purpose: str) -> str:
+    for item in reversed(OUTBOX):
+        if item["to_email"].strip().lower() == email.strip().lower() and item["purpose"] == purpose:
+            return item["code"]
+    raise AssertionError(f"no {purpose} code sent to {email}")
+
+
+def register_and_verify(
+    client: TestClient,
+    username: str,
+    email: str,
+    password: str = "password123",
+    phone: str | None = None,
+):
+    created = register(client, username, email, password, phone)
+    assert created.status_code == 201, created.text
+    code = latest_code(email, "register")
+    verified = client.post(
+        "/api/auth/verify-email",
+        json={"email": email.strip().lower(), "code": code},
+    )
+    assert verified.status_code == 200, verified.text
+    return verified
+
+
+def cookie_attr(client: TestClient, name: str, attr: str) -> str:
+    for cookie in client.cookies.jar:
+        if cookie.name == name:
+            value = getattr(cookie, attr, None)
+            if value:
+                return value
+    return "testserver.local"
+
+
+def set_refresh_cookie(client: TestClient, value: str, domain: str) -> None:
+    client.cookies.set("guatian_refresh", value, domain=domain, path="/api/auth")
+
+
+def create_post(client: TestClient, title: str = "一颗测试瓜的诞生", category: str = "drama"):
+    return client.post(
+        "/api/posts",
+        json={
+            "title": title,
+            "content": "这是一个至少二十个字的测试故事，用来验证发瓜、评论和互动的完整流程。",
+            "category": category,
+            "tags": ["#测试", "日常", "测试"],
+        },
+    )
+
+
+def test_email_html_template_contains_code_and_brand():
+    subject, html_body, text_body = render_email_html("测试瓜友", "482913", "register", 10)
+    assert "瓜田" in subject
+    assert "测试瓜友" in html_body
+    assert "482913" in html_body
+    assert "482913" in text_body
+    assert "text/html" not in html_body  # raw body only; MIME wrapping happens in emailer
+    assert "table" in html_body.lower()
+
+    subject2, html2, _ = render_email_html("测试瓜友", "135790", "reset", 10)
+    assert "重置密码" in subject2
+    assert "135790" in html2
+
+
+def test_health_meta_and_empty_list(client: TestClient):
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["database"] == "connected"
+
+    meta = client.get("/api/meta")
+    assert meta.status_code == 200
+    data = meta.json()
+    assert len(data["categories"]) == 6
+    assert data["stats"]["posts"] == 0
+    assert data["hot_tags"] == []
+
+    posts = client.get("/api/posts")
+    assert posts.status_code == 200
+    assert posts.json()["total"] == 0
+    assert posts.json()["items"] == []
+
+
+def test_auth_register_verify_refresh_rotation_and_reuse_detection(client: TestClient):
+    bad = client.post(
+        "/api/auth/register",
+        json={"username": "a", "email": "not-an-email", "password": "123"},
+    )
+    assert bad.status_code == 422
+    assert isinstance(bad.json()["detail"], str)
+
+    created = register(client, "测试瓜友", "Test@Example.com")
+    assert created.status_code == 201
+    payload = created.json()
+    assert payload["requires_verification"] is True
+    assert payload["email"] == "test@example.com"
+    assert "user" not in payload
+    assert client.cookies.get("guatian_session") is None
+    assert client.get("/api/auth/me").json()["user"] is None
+
+    # 未验证邮箱不能直接登录
+    login_unverified = client.post(
+        "/api/auth/login", json={"email": "test@example.com", "password": "password123"}
+    )
+    assert login_unverified.status_code == 403
+
+    code = latest_code("test@example.com", "register")
+    wrong_code = "000000" if code != "000000" else "111111"
+    wrong = client.post(
+        "/api/auth/verify-email", json={"email": "test@example.com", "code": wrong_code}
+    )
+    assert wrong.status_code == 400
+
+    verified = client.post(
+        "/api/auth/verify-email", json={"email": "TEST@example.com", "code": code}
+    )
+    assert verified.status_code == 200
+    user = verified.json()["user"]
+    assert user["username"] == "测试瓜友"
+    assert user["email"] == "test@example.com"
+    assert "password" not in user
+    assert client.cookies.get("guatian_session")
+    r1 = client.cookies.get("guatian_refresh")
+    assert r1
+    cookie_domain = cookie_attr(client, "guatian_refresh", "domain")
+
+    me = client.get("/api/auth/me")
+    assert me.status_code == 200
+    assert me.json()["user"]["username"] == "测试瓜友"
+
+    assert register(client, "测试瓜友2", "test@example.com").status_code == 409
+    assert register(client, "测试瓜友", "other@example.com").status_code == 409
+
+    # 刷新：旧 refresh 轮换为新 refresh
+    rotated = client.post("/api/auth/refresh")
+    assert rotated.status_code == 200
+    assert rotated.json()["user"]["username"] == "测试瓜友"
+    r2 = client.cookies.get("guatian_refresh")
+    assert r2 and r2 != r1
+
+    # 宽限期（10s）内重复使用旧 refresh 返回 409，不撤销整个 family
+    set_refresh_cookie(client, r1, cookie_domain)
+    grace = client.post("/api/auth/refresh")
+    assert grace.status_code == 409
+    set_refresh_cookie(client, r2, cookie_domain)
+    rotated_again = client.post("/api/auth/refresh")
+    assert rotated_again.status_code == 200
+    r3 = client.cookies.get("guatian_refresh")
+    assert r3 and r3 not in {r1, r2}
+
+    # 超过宽限期复用旧的已轮换 refresh：撤销整个 family
+    with app.state.testing_session() as db:
+        record = db.scalars(
+            select(RefreshToken).where(RefreshToken.token_hash == hash_refresh_token(r2))
+        ).first()
+        assert record is not None and record.replaced_by_hash
+        record.revoked_at = utcnow() - timedelta(seconds=30)
+        db.commit()
+    set_refresh_cookie(client, r2, cookie_domain)
+    reuse = client.post("/api/auth/refresh")
+    assert reuse.status_code == 401
+    assert client.cookies.get("guatian_refresh") is None
+    set_refresh_cookie(client, r3, cookie_domain)
+    family_dead = client.post("/api/auth/refresh")
+    assert family_dead.status_code == 401
+    assert client.get("/api/auth/me").json()["user"] is None
+
+    # 重新登录、登出
+    wrong_login = client.post(
+        "/api/auth/login", json={"email": "test@example.com", "password": "wrong-pass"}
+    )
+    assert wrong_login.status_code == 401
+    login = client.post(
+        "/api/auth/login", json={"email": "TEST@example.com", "password": "password123"}
+    )
+    assert login.status_code == 200
+    assert login.json()["user"]["username"] == "测试瓜友"
+    assert client.cookies.get("guatian_refresh")
+
+    logout = client.post("/api/auth/logout")
+    assert logout.status_code == 200
+    assert client.get("/api/auth/me").json()["user"] is None
+    assert client.cookies.get("guatian_refresh") is None
+
+
+def test_resend_cooldown_password_reset_and_token_invalidation(client: TestClient):
+    # 未注册邮箱也返回通用提示，不泄露账号是否存在
+    unknown = client.post("/api/auth/forgot-password", json={"email": "nobody@example.com"})
+    assert unknown.status_code == 200
+    assert len(OUTBOX) == 0
+
+    created = register(client, "重置瓜友", "reset@example.com", "oldpass123")
+    assert created.status_code == 201
+    # 刚发过注册验证码，立刻重发应触发 60s 冷却
+    resend_register = client.post(
+        "/api/auth/resend-code", json={"email": "reset@example.com", "purpose": "register"}
+    )
+    assert resend_register.status_code == 429
+
+    forgot = client.post("/api/auth/forgot-password", json={"email": "reset@example.com"})
+    assert forgot.status_code == 200
+    assert "如果该邮箱已注册" in forgot.json()["message"]
+    reset_code = latest_code("reset@example.com", "reset")
+    again = client.post("/api/auth/forgot-password", json={"email": "reset@example.com"})
+    assert again.status_code == 429
+
+    wrong = client.post(
+        "/api/auth/reset-password",
+        json={"email": "reset@example.com", "code": "999999" if reset_code != "999999" else "888888", "password": "newpass123"},
+    )
+    assert wrong.status_code == 400
+    too_short = client.post(
+        "/api/auth/reset-password",
+        json={"email": "reset@example.com", "code": reset_code, "password": "123"},
+    )
+    assert too_short.status_code == 422
+
+    reset = client.post(
+        "/api/auth/reset-password",
+        json={"email": "reset@example.com", "code": reset_code, "password": "newpass123"},
+    )
+    assert reset.status_code == 200
+    assert reset.json()["ok"] is True
+
+    # 重置后旧密码失效，新密码可登录，且邮箱被视为已验证
+    assert client.post(
+        "/api/auth/login", json={"email": "reset@example.com", "password": "oldpass123"}
+    ).status_code == 401
+    login = client.post(
+        "/api/auth/login", json={"email": "reset@example.com", "password": "newpass123"}
+    )
+    assert login.status_code == 200
+    access_before = client.cookies.get("guatian_session")
+    refresh_before = client.cookies.get("guatian_refresh")
+    assert access_before and refresh_before
+    cookie_domain = cookie_attr(client, "guatian_session", "domain")
+    assert client.get("/api/auth/me").json()["user"]["username"] == "重置瓜友"
+
+    # 冷却期过后再次重置密码：token_version+1 让旧 access 失效，同时撤销所有 refresh
+    with app.state.testing_session() as db:
+        rows = db.scalars(
+            select(EmailCode).where(
+                EmailCode.email == "reset@example.com", EmailCode.purpose == "reset"
+            )
+        ).all()
+        for row in rows:
+            row.created_at = row.created_at - timedelta(minutes=2)
+        db.commit()
+
+    forgot2 = client.post("/api/auth/forgot-password", json={"email": "reset@example.com"})
+    assert forgot2.status_code == 200
+    code2 = latest_code("reset@example.com", "reset")
+    reset2 = client.post(
+        "/api/auth/reset-password",
+        json={"email": "reset@example.com", "code": code2, "password": "newpass456"},
+    )
+    assert reset2.status_code == 200
+
+    # 旧 access token 因 token_version 变化失效；旧 refresh 也已被撤销
+    client.cookies.set("guatian_session", access_before, domain=cookie_domain, path="/")
+    client.cookies.set("guatian_refresh", refresh_before, domain=cookie_domain, path="/api/auth")
+    me_after = client.get("/api/auth/me")
+    assert me_after.status_code == 200
+    assert me_after.json()["user"] is None
+    assert client.post("/api/auth/refresh").status_code == 401
+    assert client.post(
+        "/api/auth/login", json={"email": "reset@example.com", "password": "newpass456"}
+    ).status_code == 200
+
+
+def test_required_auth_guards(client: TestClient):
+    assert create_post(client).status_code == 401
+    assert client.post("/api/posts/1/like").status_code == 401
+    assert client.post("/api/posts/1/comments", json={"content": "匿评"}).status_code == 401
+    assert client.get("/api/posts?sort=following").status_code == 401
+    assert client.get("/api/posts?bookmarked=true").status_code == 401
+    assert client.post(
+        "/api/uploads/presign",
+        json={"filename": "a.png", "content_type": "image/png", "size_bytes": 10, "media_type": "image"},
+    ).status_code == 401
+
+
+def test_post_lifecycle_permissions_and_interactions(client: TestClient):
+    register_and_verify(client, "瓜主甲", "a@example.com")
+    created = create_post(client, "甲的第一颗大瓜")
+    assert created.status_code == 201
+    post = created.json()["post"]
+    post_id = post["id"]
+    assert post["tags"] == ["测试", "日常"]
+    assert post["author"]["username"] == "瓜主甲"
+    assert post["is_owner"] is True
+    assert post["media"] == []
+
+    listing = client.get("/api/posts?sort=latest")
+    assert listing.status_code == 200
+    item = listing.json()["items"][0]
+    assert "content" not in item
+    assert item["excerpt"]
+    assert item["like_count"] == 0
+
+    detail = client.get(f"/api/posts/{post_id}")
+    assert detail.status_code == 200
+    assert detail.json()["post"]["view_count"] == 1
+    assert detail.json()["post"]["content"].startswith("这是一个")
+
+    like1 = client.post(f"/api/posts/{post_id}/like")
+    assert like1.json() == {"liked": True, "like_count": 1}
+    like2 = client.post(f"/api/posts/{post_id}/like")
+    assert like2.json() == {"liked": True, "like_count": 1}
+    unlike = client.delete(f"/api/posts/{post_id}/like")
+    assert unlike.json() == {"liked": False, "like_count": 0}
+
+    bookmark = client.post(f"/api/posts/{post_id}/bookmark")
+    assert bookmark.json() == {"bookmarked": True, "bookmark_count": 1}
+    bookmarked_list = client.get("/api/posts?bookmarked=true")
+    assert bookmarked_list.json()["total"] == 1
+    unbookmark = client.delete(f"/api/posts/{post_id}/bookmark")
+    assert unbookmark.json() == {"bookmarked": False, "bookmark_count": 0}
+
+    patched = client.patch(f"/api/posts/{post_id}", json={"title": "改过标题的瓜"})
+    assert patched.status_code == 200
+    assert patched.json()["post"]["title"] == "改过标题的瓜"
+    assert client.patch(f"/api/posts/{post_id}", json={"category": "unknown"}).status_code == 422
+
+    client.post("/api/auth/logout")
+    register_and_verify(client, "瓜友乙", "b@example.com")
+    assert client.patch(f"/api/posts/{post_id}", json={"title": "我偏要改"}).status_code == 403
+    assert client.delete(f"/api/posts/{post_id}").status_code == 403
+    assert client.post(f"/api/posts/{post_id}/like").json()["like_count"] == 1
+
+    root = client.post(f"/api/posts/{post_id}/comments", json={"content": "先坐前排"})
+    assert root.status_code == 201
+    root_id = root.json()["comment"]["id"]
+    reply = client.post(
+        f"/api/posts/{post_id}/comments",
+        json={"content": "回复一下前排", "parent_id": root_id},
+    )
+    assert reply.status_code == 201
+    reply_id = reply.json()["comment"]["id"]
+    assert reply.json()["comment"]["parent_id"] == root_id
+
+    nested = client.post(
+        f"/api/posts/{post_id}/comments",
+        json={"content": "回复楼中楼", "parent_id": reply_id},
+    )
+    assert nested.status_code == 201
+    assert nested.json()["comment"]["parent_id"] == root_id
+    assert nested.json()["comment"]["reply_to_username"] == "瓜友乙"
+
+    comments = client.get(f"/api/posts/{post_id}/comments")
+    assert comments.status_code == 200
+    assert comments.json()["total"] == 3
+    first_thread = comments.json()["items"][0]
+    assert first_thread["id"] == root_id
+    assert len(first_thread["replies"]) == 2
+
+    client.post("/api/auth/logout")
+    assert client.post(
+        "/api/auth/login", json={"email": "a@example.com", "password": "password123"}
+    ).status_code == 200
+    deleted = client.delete(f"/api/posts/{post_id}")
+    assert deleted.status_code == 200
+    assert client.get(f"/api/posts/{post_id}").status_code == 404
+
+
+def test_comment_delete_cascades_replies_and_checks_permission(client: TestClient):
+    register_and_verify(client, "楼主", "owner@example.com")
+    post_id = create_post(client).json()["post"]["id"]
+    owner_comment = client.post(f"/api/posts/{post_id}/comments", json={"content": "楼主自己的补充"}).json()["comment"]
+
+    client.post("/api/auth/logout")
+    register_and_verify(client, "路人", "guest@example.com")
+    guest_comment = client.post(f"/api/posts/{post_id}/comments", json={"content": "路人发言"}).json()["comment"]
+    reply = client.post(
+        f"/api/posts/{post_id}/comments",
+        json={"content": "回复路人", "parent_id": guest_comment["id"]},
+    ).json()["comment"]
+
+    assert client.delete(f"/api/comments/{owner_comment['id']}").status_code == 403
+    assert client.delete(f"/api/comments/{reply['id']}").status_code == 200
+    assert client.get(f"/api/posts/{post_id}").json()["post"]["comment_count"] == 2
+
+    client.post("/api/auth/logout")
+    client.post("/api/auth/login", json={"email": "owner@example.com", "password": "password123"})
+    removed = client.delete(f"/api/comments/{guest_comment['id']}")
+    assert removed.status_code == 200
+    assert removed.json()["comment_count"] == 1
+    comments = client.get(f"/api/posts/{post_id}/comments").json()
+    assert comments["total"] == 1
+    assert comments["items"][0]["id"] == owner_comment["id"]
+
+
+def test_follow_profile_search_and_hot_sort(client: TestClient):
+    register_and_verify(client, "作者甲", "jia@example.com")
+    id_a = client.get("/api/auth/me").json()["user"]["id"]
+    post_a = create_post(client, "图书馆豆浆暗号", category="campus").json()["post"]
+    client.post("/api/auth/logout")
+
+    register_and_verify(client, "作者乙", "yi@example.com")
+    id_b = client.get("/api/auth/me").json()["user"]["id"]
+    post_b = create_post(client, "职场奶茶调研", category="work").json()["post"]
+    client.post("/api/auth/logout")
+
+    register_and_verify(client, "读者丙", "bing@example.com")
+    id_c = client.get("/api/auth/me").json()["user"]["id"]
+    follows = client.post(f"/api/users/{id_a}/follow")
+    assert follows.status_code == 200
+    assert follows.json() == {"following": True, "follower_count": 1}
+    assert client.post(f"/api/users/{id_c}/follow").status_code == 400
+    assert client.post("/api/users/999/follow").status_code == 404
+
+    profile = client.get(f"/api/users/{id_a}").json()
+    assert profile["stats"]["followers"] == 1
+    assert profile["is_following"] is True
+    assert "email" not in profile
+
+    suggestions = client.get("/api/users/suggestions").json()["items"]
+    assert [item["id"] for item in suggestions] == [id_b]
+
+    following_feed = client.get("/api/posts?sort=following").json()
+    assert following_feed["total"] == 1
+    assert following_feed["items"][0]["id"] == post_a["id"]
+
+    search = client.get("/api/posts?q=豆浆").json()
+    assert search["total"] == 1
+    assert search["items"][0]["id"] == post_a["id"]
+
+    categorized = client.get("/api/posts?category=work").json()
+    assert categorized["total"] == 1
+    assert categorized["items"][0]["id"] == post_b["id"]
+
+    hot = client.get("/api/posts?sort=hot").json()
+    assert hot["total"] == 2
+
+    update = client.patch(
+        "/api/users/me",
+        json={"username": "读者丙丙", "bio": "只吃保熟的瓜", "avatar_color": "#1F6D52"},
+    )
+    assert update.status_code == 200
+    assert update.json()["user"]["username"] == "读者丙丙"
+    assert client.patch("/api/users/me", json={"avatar_color": "#123456"}).status_code == 400
+    assert client.patch("/api/users/me", json={"username": "作者甲"}).status_code == 409
+
+    unfollow = client.delete(f"/api/users/{id_a}/follow")
+    assert unfollow.json() == {"following": False, "follower_count": 0}
+    assert client.get("/api/posts?sort=following").json()["total"] == 0
+
+
+@pytest.fixture()
+def fake_oss(monkeypatch):
+    state = {"heads": {}, "deleted": []}
+
+    def is_enabled():
+        return True
+
+    def presign_put(key, content_type):
+        return (
+            f"https://fulk-customs.oss-cn-shanghai.aliyuncs.com/{key}?Expires=test",
+            {"Content-Type": content_type},
+        )
+
+    def head_object(key):
+        return state["heads"].get(key)
+
+    def signed_get_url(key):
+        return f"https://fulk-customs.oss-cn-shanghai.aliyuncs.com/{key}?sig=get"
+
+    def delete_object(key):
+        state["deleted"].append(key)
+        return True
+
+    monkeypatch.setattr("app.oss_storage.is_enabled", is_enabled)
+    monkeypatch.setattr("app.oss_storage.presign_put", presign_put)
+    monkeypatch.setattr("app.oss_storage.head_object", head_object)
+    monkeypatch.setattr("app.oss_storage.signed_get_url", signed_get_url)
+    monkeypatch.setattr("app.oss_storage.delete_object", delete_object)
+    return state
+
+
+def test_uploads_presign_and_post_media_with_mock_oss(client: TestClient, fake_oss):
+    register_and_verify(client, "媒体瓜主", "media@example.com")
+    media_uid = client.get("/api/auth/me").json()["user"]["id"]
+    config = client.get("/api/uploads/config").json()
+    assert config["enabled"] is True
+    assert config["max_images"] == 9
+    assert config["max_videos"] == 1
+
+    presign = client.post(
+        "/api/uploads/presign",
+        json={
+            "filename": "瓜.png",
+            "content_type": "image/png",
+            "size_bytes": 1234,
+            "media_type": "image",
+        },
+    )
+    assert presign.status_code == 200
+    data = presign.json()
+    assert data["method"] == "PUT"
+    assert data["headers"] == {"Content-Type": "image/png"}
+    key = data["object_key"]
+    assert key.startswith(f"posts/{media_uid}/") and key.endswith(".png")
+    assert data["upload_url"].startswith(
+        f"https://fulk-customs.oss-cn-shanghai.aliyuncs.com/posts/{media_uid}/"
+    )
+
+    bad_type = client.post(
+        "/api/uploads/presign",
+        json={"filename": "x.pdf", "content_type": "application/pdf", "size_bytes": 10, "media_type": "image"},
+    )
+    assert bad_type.status_code == 422
+    too_big = client.post(
+        "/api/uploads/presign",
+        json={
+            "filename": "big.mp4",
+            "content_type": "video/mp4",
+            "size_bytes": 201 * 1024 * 1024,
+            "media_type": "video",
+        },
+    )
+    assert too_big.status_code == 422
+
+    # 对象尚不存在 -> 400
+    missing = client.post(
+        "/api/posts",
+        json={
+            "title": "引用不存在的媒体",
+            "content": "这是一个至少二十个字的测试故事，用来验证媒体校验流程是否可靠。",
+            "category": "drama",
+            "media": [
+                {
+                    "object_key": key,
+                    "media_type": "image",
+                    "mime_type": "image/png",
+                    "size_bytes": 1234,
+                    "original_name": "瓜.png",
+                }
+            ],
+        },
+    )
+    assert missing.status_code == 400
+
+    fake_oss["heads"][key] = {"size": 1234, "content_type": "image/png"}
+    created = client.post(
+        "/api/posts",
+        json={
+            "title": "带图的大瓜",
+            "content": "这是一个至少二十个字的测试故事，用来验证媒体上传和展示流程是否正常。",
+            "category": "drama",
+            "media": [
+                {
+                    "object_key": key,
+                    "media_type": "image",
+                    "mime_type": "image/png",
+                    "size_bytes": 1234,
+                    "original_name": "瓜.png",
+                }
+            ],
+        },
+    )
+    assert created.status_code == 201, created.text
+    post = created.json()["post"]
+    assert len(post["media"]) == 1
+    assert post["media"][0]["object_key"] == key
+    assert post["media"][0]["media_type"] == "image"
+    assert post["media"][0]["url"].endswith("?sig=get")
+
+    detail = client.get(f"/api/posts/{post['id']}").json()["post"]
+    assert detail["media"][0]["url"] == post["media"][0]["url"]
+    listing_item = client.get("/api/posts?sort=latest").json()["items"][0]
+    assert listing_item["media"][0]["object_key"] == key
+
+    # 不能用别人的 key
+    client.post("/api/auth/logout")
+    register_and_verify(client, "路过的瓜友", "other-media@example.com")
+    stolen = client.post(
+        "/api/posts",
+        json={
+            "title": "想偷用别人的图",
+            "content": "这是一个至少二十个字的测试故事，用来验证媒体归属校验是否可靠。",
+            "category": "drama",
+            "media": [
+                {
+                    "object_key": key,
+                    "media_type": "image",
+                    "mime_type": "image/png",
+                    "size_bytes": 1234,
+                    "original_name": "瓜.png",
+                }
+            ],
+        },
+    )
+    assert stolen.status_code == 403
+
+    # 超过 9 张图在 schema 层被拒绝
+    too_many = client.post(
+        "/api/posts",
+        json={
+            "title": "图太多啦",
+            "content": "这是一个至少二十个字的测试故事，用来验证媒体数量上限是否生效。",
+            "category": "drama",
+            "media": [
+                {
+                    "object_key": f"posts/2/2026/01/{index:032x}.jpg",
+                    "media_type": "image",
+                    "mime_type": "image/jpeg",
+                    "size_bytes": 100,
+                    "original_name": f"{index}.jpg",
+                }
+                for index in range(10)
+            ],
+        },
+    )
+    assert too_many.status_code == 422
+
+    # 普通作者删除为软删，不清理 OSS 对象
+    client.post("/api/auth/logout")
+    client.post("/api/auth/login", json={"email": "media@example.com", "password": "password123"})
+    deleted = client.delete(f"/api/posts/{post['id']}")
+    assert deleted.status_code == 200
+    assert key not in fake_oss["deleted"]
+
+    # admin 硬删除才物理清理 OSS 对象
+    client.post("/api/auth/logout")
+    admin_login = client.post("/api/auth/login", json={"email": "admin", "password": "admin123@"})
+    assert admin_login.status_code == 200
+    hard = client.delete(f"/api/admin/posts/{post['id']}")
+    assert hard.status_code == 200
+    assert key in fake_oss["deleted"]
+
+
+def login_admin(client: TestClient) -> dict:
+    resp = client.post("/api/auth/login", json={"email": "admin", "password": "admin123@"})
+    assert resp.status_code == 200, resp.text
+    return resp.json()["user"]
+
+
+def test_admin_login_and_permission_guards(client: TestClient):
+    # 未登录 401
+    assert client.get("/api/admin/stats").status_code == 401
+
+    # 普通用户 403
+    register_and_verify(client, "普通瓜友", "normal@example.com")
+    assert client.get("/api/admin/stats").status_code == 403
+
+    # admin 登录成功
+    admin = login_admin(client)
+    assert admin["is_admin"] is True
+    assert admin["role"] == "admin"
+    stats = client.get("/api/admin/stats")
+    assert stats.status_code == 200
+    body = stats.json()
+    for key in (
+        "users",
+        "active_users",
+        "admins",
+        "posts",
+        "deleted_posts",
+        "comments",
+        "deleted_comments",
+    ):
+        assert key in body
+    assert body["admins"] == 1
+    assert body["users"] == 1
+
+
+def test_phone_validation_and_uniqueness(client: TestClient):
+    bad = register(client, "手机号坏瓜", "bad-phone@example.com", phone="12345678901")
+    assert bad.status_code == 422
+
+    phone = "13800138000"
+    first = register_and_verify(client, "手机号甲", "phone-a@example.com", phone=phone)
+    assert first.status_code == 200
+
+    dup = register(client, "手机号乙", "phone-b@example.com", phone=phone)
+    assert dup.status_code == 409
+    assert dup.json()["detail"] == "这个手机号已经注册过啦"
+
+    # 修改资料时手机号查重（排除自己）
+    register_and_verify(client, "手机号丙", "phone-c@example.com", phone="13911112222")
+    clash = client.patch("/api/users/me", json={"phone": phone})
+    assert clash.status_code == 409
+    assert clash.json()["detail"] == "这个手机号已经被使用了"
+
+    ok = client.patch("/api/users/me", json={"phone": "13933334444"})
+    assert ok.status_code == 200
+    assert ok.json()["user"]["phone"] == "13933334444"
+
+
+def test_login_supports_username(client: TestClient):
+    register_and_verify(client, "名字登录", "name@example.com")
+    by_username = client.post(
+        "/api/auth/login", json={"email": "名字登录", "password": "password123"}
+    )
+    assert by_username.status_code == 200
+    assert by_username.json()["user"]["username"] == "名字登录"
+
+    wrong = client.post(
+        "/api/auth/login", json={"email": "名字登录", "password": "wrong-pass"}
+    )
+    assert wrong.status_code == 401
+
+
+def test_soft_delete_post_visibility_and_restore(client: TestClient):
+    register_and_verify(client, "软删楼主", "soft@example.com")
+    created = create_post(client, "即将被软删的瓜")
+    post_id = created.json()["post"]["id"]
+
+    # 楼主软删
+    soft = client.delete(f"/api/posts/{post_id}")
+    assert soft.status_code == 200
+    # 楼主本人也不可见
+    assert client.get(f"/api/posts/{post_id}").status_code == 404
+    assert client.get("/api/posts").json()["total"] == 0
+
+    # 未登录访客看不到已删帖
+    client.post("/api/auth/logout")
+    assert client.get(f"/api/posts/{post_id}").status_code == 404
+    assert client.get("/api/posts").json()["total"] == 0
+
+    # admin 可见并带标记
+    login_admin(client)
+    detail = client.get(f"/api/posts/{post_id}")
+    assert detail.status_code == 200
+    post = detail.json()["post"]
+    assert post["is_deleted"] is True
+    assert post["deleted_at"] is not None
+    listing = client.get("/api/posts").json()
+    assert listing["total"] == 1
+    assert listing["items"][0]["is_deleted"] is True
+
+    # admin 恢复后访客可见
+    restored = client.post(f"/api/admin/posts/{post_id}/restore")
+    assert restored.status_code == 200
+    assert restored.json()["post"]["is_deleted"] is False
+    client.post("/api/auth/logout")
+    assert client.get(f"/api/posts/{post_id}").status_code == 200
+    assert client.get("/api/posts").json()["total"] == 1
+
+
+def test_admin_comment_soft_delete_restore_hard_delete(client: TestClient):
+    register_and_verify(client, "评论楼主", "comment-owner@example.com")
+    post_id = create_post(client, "评论归属的瓜").json()["post"]["id"]
+
+    client.post("/api/auth/logout")
+    register_and_verify(client, "评论甲", "comment-a@example.com")
+    root = client.post(f"/api/posts/{post_id}/comments", json={"content": "楼主前排"})
+    root_id = root.json()["comment"]["id"]
+    reply = client.post(
+        f"/api/posts/{post_id}/comments",
+        json={"content": "回复前排", "parent_id": root_id},
+    )
+    reply_id = reply.json()["comment"]["id"]
+
+    login_admin(client)
+    soft = client.post(f"/api/admin/comments/{root_id}/soft-delete")
+    assert soft.status_code == 200
+    assert soft.json()["comment_count"] == 0
+
+    admin_list = client.get("/api/admin/comments").json()
+    assert admin_list["total"] == 2
+    assert {item["id"] for item in admin_list["items"]} == {root_id, reply_id}
+    assert all(item["is_deleted"] for item in admin_list["items"])
+
+    # 非管理员看不到已删评论
+    client.post("/api/auth/logout")
+    comments = client.get(f"/api/posts/{post_id}/comments").json()
+    assert comments["total"] == 0
+
+    login_admin(client)
+    restore = client.post(f"/api/admin/comments/{root_id}/restore")
+    assert restore.status_code == 200
+    assert restore.json()["comment_count"] == 2
+    active = client.get(f"/api/posts/{post_id}/comments").json()
+    assert active["total"] == 2
+
+    hard = client.delete(f"/api/admin/comments/{root_id}")
+    assert hard.status_code == 200
+    assert hard.json()["comment_count"] == 0
+    admin_after = client.get("/api/admin/comments").json()
+    assert admin_after["total"] == 0
+
+
+def test_admin_user_activation_guards(client: TestClient):
+    register_and_verify(client, "被停用用户", "inactive@example.com")
+    target_id = client.get("/api/auth/me").json()["user"]["id"]
+
+    login_admin(client)
+    deactivate = client.patch(f"/api/admin/users/{target_id}", json={"is_active": False})
+    assert deactivate.status_code == 200
+    assert deactivate.json()["user"]["is_active"] is False
+
+    # 停用后无法登录
+    client.post("/api/auth/logout")
+    blocked = client.post(
+        "/api/auth/login", json={"email": "inactive@example.com", "password": "password123"}
+    )
+    assert blocked.status_code == 403
+    assert blocked.json()["detail"] == "账号已被管理员停用"
+
+    # 不能停用自己 / 不能把自己降级
+    login_admin(client)
+    me_id = client.get("/api/auth/me").json()["user"]["id"]
+    assert client.patch(f"/api/admin/users/{me_id}", json={"is_active": False}).status_code == 400
+    assert client.patch(f"/api/admin/users/{me_id}", json={"role": "user"}).status_code == 400
+
+    # 重新启用
+    reactivate = client.patch(f"/api/admin/users/{target_id}", json={"is_active": True})
+    assert reactivate.status_code == 200
+    assert reactivate.json()["user"]["is_active"] is True
+
+
+# --------------------------------------------------------------------------- #
+# A. 违规下架三态
+# --------------------------------------------------------------------------- #
+
+
+def test_takedown_hidden_from_public_and_admin_visible(client: TestClient):
+    register_and_verify(client, "下架楼主", "takedown-owner@example.com")
+    created = create_post(client, "即将被下架的瓜")
+    post_id = created.json()["post"]["id"]
+
+    # 正常状态：游客列表可见
+    guest_list = client.get("/api/posts").json()
+    assert guest_list["total"] == 1
+
+    login_admin(client)
+    takedown = client.post(
+        f"/api/admin/posts/{post_id}/takedown", json={"reason": "含不实信息"}
+    )
+    assert takedown.status_code == 200, takedown.text
+    body = takedown.json()["post"]
+    assert body["status"] == "takedown"
+    assert body["is_takedown"] is True
+    assert body["takedown_reason"] == "含不实信息"
+
+    # admin 列表 / 详情 / 评论仍可见并带状态标记
+    admin_list = client.get("/api/admin/posts?status=takedown").json()
+    assert admin_list["total"] == 1
+    assert admin_list["items"][0]["id"] == post_id
+    admin_detail = client.get(f"/api/posts/{post_id}").json()["post"]
+    assert admin_detail["status"] == "takedown"
+    assert admin_detail["is_takedown"] is True
+    admin_comments = client.get(f"/api/posts/{post_id}/comments").json()
+    assert admin_comments["locked"] is False
+
+    stats = client.get("/api/admin/stats").json()
+    assert stats["takedown_posts"] == 1
+    assert stats["posts"] == 0
+
+    # 作者本人 / 游客 / 普通用户一律 404，互动与评论入口不可访问
+    client.post("/api/auth/logout")
+    assert client.get(f"/api/posts/{post_id}").status_code == 404
+    assert client.get("/api/posts").json()["total"] == 0
+    assert client.get(f"/api/posts/{post_id}/comments").status_code == 404
+
+    register_and_verify(client, "路过吃瓜人", "takedown-bystander@example.com")
+    assert client.get(f"/api/posts/{post_id}").status_code == 404
+    assert client.post(f"/api/posts/{post_id}/like").status_code == 404
+    assert client.patch(
+        f"/api/posts/{post_id}", json={"title": "改不动这颗瓜"}
+    ).status_code == 404
+    assert client.delete(f"/api/posts/{post_id}").status_code == 404
+    assert client.post(
+        f"/api/posts/{post_id}/comments", json={"content": "凑个热闹"}
+    ).status_code == 404
+
+    # admin 恢复上架后重新对普通用户可见
+    client.post("/api/auth/logout")
+    login_admin(client)
+    restored = client.post(f"/api/admin/posts/{post_id}/untakedown")
+    assert restored.status_code == 200
+    assert restored.json()["post"]["status"] == "active"
+    assert restored.json()["post"]["is_takedown"] is False
+    client.post("/api/auth/logout")
+    assert client.get(f"/api/posts/{post_id}").status_code == 200
+    assert client.get("/api/posts").json()["total"] == 1
+
+
+def test_admin_posts_status_filter_three_states(client: TestClient):
+    register_and_verify(client, "三态楼主", "three-state@example.com")
+    p_active = create_post(client, "正常状态瓜").json()["post"]["id"]
+    p_takedown = create_post(client, "下架状态瓜").json()["post"]["id"]
+    p_deleted = create_post(client, "删除状态瓜").json()["post"]["id"]
+
+    login_admin(client)
+    client.post(f"/api/admin/posts/{p_takedown}/takedown", json={"reason": "违规"})
+    client.post(f"/api/admin/posts/{p_deleted}/soft-delete")
+
+    active = client.get("/api/admin/posts?status=active").json()
+    takedown = client.get("/api/admin/posts?status=takedown").json()
+    deleted = client.get("/api/admin/posts?status=deleted").json()
+    assert {item["id"] for item in active["items"]} == {p_active}
+    assert {item["id"] for item in takedown["items"]} == {p_takedown}
+    assert {item["id"] for item in deleted["items"]} == {p_deleted}
+    assert takedown["items"][0]["status"] == "takedown"
+    assert deleted["items"][0]["status"] == "deleted"
+
+
+# --------------------------------------------------------------------------- #
+# B. 僵尸用户（独立表 / 定时任务 / 数据库锁）
+# --------------------------------------------------------------------------- #
+
+
+def test_bots_stored_in_bot_users_independently(client: TestClient):
+    from app.bots import BOTS, ensure_bots
+
+    with app.state.testing_session() as db:
+        users_before = db.scalar(select(func.count()).select_from(User))
+        created = ensure_bots(db)
+        assert created == len(BOTS)
+        users_after = db.scalar(select(func.count()).select_from(User))
+        assert users_after == users_before
+        assert db.scalar(select(func.count()).select_from(BotUser)) == len(BOTS)
+        assert ensure_bots(db) == 0
+
+
+def test_bot_seed_idempotent_and_skips_hidden_posts(client: TestClient):
+    register_and_verify(client, "bot楼主", "bot-owner@example.com")
+    post_a = create_post(client, "正常瓜 A").json()["post"]["id"]
+    post_b = create_post(client, "正常瓜 B").json()["post"]["id"]
+
+    login_admin(client)
+    client.post(f"/api/admin/posts/{post_b}/takedown", json={"reason": "测试下架"})
+    client.post("/api/auth/logout")
+
+    from app.bots import run_bot_seed
+
+    with app.state.testing_session() as db:
+        first = run_bot_seed(db, 12)
+        assert first["skipped"] is False
+        assert first["likes"] + first["comments"] > 0
+
+        likes_a = db.scalar(
+            select(func.count()).select_from(PostLike).where(PostLike.post_id == post_a)
+        )
+        comments_a = db.scalar(
+            select(func.count()).select_from(Comment).where(Comment.post_id == post_a)
+        )
+        assert likes_a + comments_a > 0
+        # 下架帖不会产生任何 bot 互动
+        assert (
+            db.scalar(
+                select(func.count()).select_from(PostLike).where(PostLike.post_id == post_b)
+            )
+            == 0
+        )
+        assert (
+            db.scalar(
+                select(func.count()).select_from(Comment).where(Comment.post_id == post_b)
+            )
+            == 0
+        )
+
+        second = run_bot_seed(db, 12)
+        assert second["skipped"] is True
+        total_likes = db.scalar(
+            select(func.count()).select_from(PostLike).where(PostLike.bot_id.is_not(None))
+        )
+        total_comments = db.scalar(
+            select(func.count()).select_from(Comment).where(Comment.bot_id.is_not(None))
+        )
+        assert total_likes == first["likes"]
+        assert total_comments == first["comments"]
+
+
+def test_bot_tick_no_duplicate_likes_and_counts_match(client: TestClient):
+    register_and_verify(client, "tick楼主", "tick-owner@example.com")
+    for _ in range(3):
+        create_post(client, "tick 瓜")
+
+    from app.bots import run_bot_seed, run_bot_tick
+
+    with app.state.testing_session() as db:
+        run_bot_seed(db, 10)
+        t1 = run_bot_tick(db, 4)
+        t2 = run_bot_tick(db, 4)
+        assert t1["likes"] + t1["comments"] <= 4
+        assert t2["likes"] + t2["comments"] <= 4
+
+        pairs = db.execute(
+            select(PostLike.post_id, PostLike.bot_id).where(PostLike.bot_id.is_not(None))
+        ).all()
+        assert len(pairs) == len(set(pairs))
+
+        posts = db.scalars(select(Post)).all()
+        for post in posts:
+            likes = db.scalar(
+                select(func.count()).select_from(PostLike).where(PostLike.post_id == post.id)
+            )
+            comments = db.scalar(
+                select(func.count())
+                .select_from(Comment)
+                .where(Comment.post_id == post.id, Comment.deleted_at.is_(None))
+            )
+            assert post.like_count == likes
+            assert post.comment_count == comments
+
+
+def test_bot_comment_api_shape_and_admin_moderation(client: TestClient):
+    register_and_verify(client, "bot评论楼主", "bot-comment-owner@example.com")
+    post_id = create_post(client, "机器人要发言的瓜").json()["post"]["id"]
+
+    from app.bots import ensure_bots
+
+    with app.state.testing_session() as db:
+        ensure_bots(db)
+        bot = db.scalar(select(BotUser).limit(1))
+        db.add(Comment(post_id=post_id, bot_id=bot.id, content="机器人来串个门"))
+        db.commit()
+        bot_comment_id = db.scalar(
+            select(Comment).where(Comment.bot_id.is_not(None))
+        ).id
+
+    # 帖主可见：bot 评论不是自己的，但帖主有权删除
+    comments = client.get(f"/api/posts/{post_id}/comments").json()
+    assert comments["total"] == 1
+    item = comments["items"][0]
+    assert item["author"]["is_bot"] is True
+    assert item["author"]["id"] < 0
+    assert item["is_bot"] is True
+    assert item["is_owner"] is False
+    assert item["can_delete"] is True
+
+    # 普通路人不可删
+    register_and_verify(client, "bot评论路人", "bot-comment-passersby@example.com")
+    passer = client.get(f"/api/posts/{post_id}/comments").json()["items"][0]
+    assert passer["can_delete"] is False
+    assert passer["is_owner"] is False
+
+    # 管理端可见，可软删 / 恢复 / 硬删，计数正确
+    login_admin(client)
+    admin_list = client.get("/api/admin/comments").json()
+    assert admin_list["total"] == 1
+    assert admin_list["items"][0]["is_bot"] is True
+
+    soft = client.post(f"/api/admin/comments/{bot_comment_id}/soft-delete")
+    assert soft.status_code == 200
+    assert soft.json()["comment_count"] == 0
+
+    restore = client.post(f"/api/admin/comments/{bot_comment_id}/restore")
+    assert restore.status_code == 200
+    assert restore.json()["comment_count"] == 1
+
+    hard = client.delete(f"/api/admin/comments/{bot_comment_id}")
+    assert hard.status_code == 200
+    assert hard.json()["comment_count"] == 0
+    assert client.get("/api/admin/comments").json()["total"] == 0
+
+
+def test_scheduler_lock_exclusive_then_reusable_after_expiry(client: TestClient):
+    from app.bots import acquire_scheduler_lock
+    from app.models import SchedulerLock
+
+    with app.state.testing_session() as db:
+        assert acquire_scheduler_lock(db, "lock-test", "worker-a", 60) is True
+        assert acquire_scheduler_lock(db, "lock-test", "worker-b", 60) is False
+
+        row = db.get(SchedulerLock, "lock-test")
+        row.locked_until = utcnow() - timedelta(seconds=1)
+        db.commit()
+        assert acquire_scheduler_lock(db, "lock-test", "worker-b", 60) is True
+
+
+# --------------------------------------------------------------------------- #
+# C. 游客内容限制
+# --------------------------------------------------------------------------- #
+
+
+def test_guest_post_list_locked_no_media_or_content(client: TestClient):
+    register_and_verify(client, "游客楼主", "guest-owner@example.com")
+    long_content = (
+        "这是一段用来验证游客列表锁定规则的较长正文，包含足够多的汉字，"
+        "确保摘要被截断到四十四字以内，并且不泄露完整内容与签名媒体地址。"
+    ) * 2
+    client.post(
+        "/api/posts",
+        json={"title": "游客可见的瓜", "content": long_content, "category": "drama", "tags": ["测试"]},
+    )
+    client.post("/api/auth/logout")
+
+    listing = client.get("/api/posts")
+    assert listing.status_code == 200
+    item = listing.json()["items"][0]
+    assert item["locked"] is True
+    assert "content" not in item
+    assert item["media"] == []
+    assert len(item["excerpt"].rstrip("…")) <= 44
+
+
+def test_guest_post_detail_locked_preview_and_logged_in_full(
+    client: TestClient, fake_oss
+):
+    register_and_verify(client, "详情楼主", "detail-owner@example.com")
+    original = (
+        "这是一段足够长的原始正文，用来验证游客详情页只返回截断预览而不泄露完整内容，"
+        "同时登录用户可以看到完整正文与媒体签名地址，两边行为必须严格区分开来。"
+    )
+    presign = client.post(
+        "/api/uploads/presign",
+        json={"filename": "x.png", "content_type": "image/png", "size_bytes": 10, "media_type": "image"},
+    ).json()
+    key = presign["object_key"]
+    fake_oss["heads"][key] = {"size": 10, "content_type": "image/png"}
+    created = client.post(
+        "/api/posts",
+        json={
+            "title": "锁定详情测试瓜",
+            "content": original,
+            "category": "drama",
+            "tags": ["测试"],
+            "media": [
+                {
+                    "object_key": key,
+                    "media_type": "image",
+                    "mime_type": "image/png",
+                    "size_bytes": 10,
+                    "original_name": "x.png",
+                }
+            ],
+        },
+    )
+    assert created.status_code == 201, created.text
+    post_id = created.json()["post"]["id"]
+
+    # 游客：锁定预览、无媒体、完整正文不出现在响应里
+    client.post("/api/auth/logout")
+    detail = client.get(f"/api/posts/{post_id}")
+    assert detail.status_code == 200
+    guest = detail.json()["post"]
+    assert guest["locked"] is True
+    assert guest["media"] == []
+    assert len(guest["content"]) < len(original)
+    assert original not in detail.text
+
+    # 登录用户：完整正文 + 媒体签名地址
+    register_and_verify(client, "详情读者", "detail-reader@example.com")
+    detail2 = client.get(f"/api/posts/{post_id}").json()["post"]
+    assert detail2["locked"] is False
+    assert detail2["content"] == original
+    assert len(detail2["media"]) == 1
+    assert detail2["media"][0]["url"].endswith("?sig=get")
+
+
+def test_guest_comments_hidden_and_logged_in_visible(client: TestClient):
+    register_and_verify(client, "评论楼主", "comment-owner-c@example.com")
+    post_id = create_post(client, "评论区锁定瓜").json()["post"]["id"]
+    root = client.post(
+        f"/api/posts/{post_id}/comments", json={"content": "楼主说一句"}
+    ).json()["comment"]
+
+    client.post("/api/auth/logout")
+    guest = client.get(f"/api/posts/{post_id}/comments")
+    assert guest.status_code == 200
+    body = guest.json()
+    assert body["items"] == []
+    assert body["locked"] is True
+    assert body["total"] == 1
+
+    register_and_verify(client, "评论读者", "comment-reader-c@example.com")
+    member = client.get(f"/api/posts/{post_id}/comments").json()
+    assert member["locked"] is False
+    assert member["total"] == 1
+    assert member["items"][0]["id"] == root["id"]
