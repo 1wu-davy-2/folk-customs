@@ -309,6 +309,24 @@ class ProfileUpdateIn(BaseModel):
         return value.upper()
 
 
+def _validate_media_items(media: list[PostMediaIn]) -> None:
+    keys: set[str] = set()
+    images = 0
+    videos = 0
+    for item in media:
+        if item.object_key in keys:
+            raise ValueError("不能重复添加同一个媒体文件")
+        keys.add(item.object_key)
+        if item.media_type == "image":
+            images += 1
+        else:
+            videos += 1
+    if images > MAX_IMAGES_PER_POST:
+        raise ValueError(f"每颗瓜最多上传 {MAX_IMAGES_PER_POST} 张图片")
+    if videos > MAX_VIDEOS_PER_POST:
+        raise ValueError(f"每颗瓜最多上传 {MAX_VIDEOS_PER_POST} 个视频")
+
+
 class PostCreateIn(BaseModel):
     title: str
     content: str
@@ -345,21 +363,7 @@ class PostCreateIn(BaseModel):
 
     @model_validator(mode="after")
     def validate_media(self) -> "PostCreateIn":
-        keys: set[str] = set()
-        images = 0
-        videos = 0
-        for item in self.media:
-            if item.object_key in keys:
-                raise ValueError("不能重复添加同一个媒体文件")
-            keys.add(item.object_key)
-            if item.media_type == "image":
-                images += 1
-            else:
-                videos += 1
-        if images > MAX_IMAGES_PER_POST:
-            raise ValueError(f"每颗瓜最多上传 {MAX_IMAGES_PER_POST} 张图片")
-        if videos > MAX_VIDEOS_PER_POST:
-            raise ValueError(f"每颗瓜最多上传 {MAX_VIDEOS_PER_POST} 个视频")
+        _validate_media_items(self.media)
         return self
 
 
@@ -403,6 +407,16 @@ class PostUpdateIn(BaseModel):
         if value is None:
             return None
         return _clean_tags(value)
+
+
+class BotPostUpdateIn(PostUpdateIn):
+    media: list[PostMediaIn] | None = None
+
+    @model_validator(mode="after")
+    def validate_media(self) -> "BotPostUpdateIn":
+        if self.media is not None:
+            _validate_media_items(self.media)
+        return self
 
 
 class CommentCreateIn(BaseModel):

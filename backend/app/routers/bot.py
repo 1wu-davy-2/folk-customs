@@ -5,14 +5,20 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from .. import oss_storage
 from ..bot_guide import build_bot_guide, render_bot_guide_markdown
 from ..constants import CATEGORY_MAP
 from ..database import get_db
 from ..deps import get_current_bot_key
 from ..models import BotApiKey, Post, User, utcnow
-from ..schemas import PostCreateIn, PostUpdateIn
+from ..schemas import BotPostUpdateIn, PostCreateIn
 from ..serializers import serialize_post, user_public
-from ..services import get_post_or_none
+from ..services import (
+    add_post_media,
+    get_post_or_none,
+    replace_post_media,
+    verify_media_inputs,
+)
 from ..system_bot import ensure_system_bot_user, find_system_bot_user
 
 router = APIRouter(prefix="/bot", tags=["bot"])
@@ -155,12 +161,8 @@ def bot_create_post(
     key: BotApiKey = Depends(get_current_bot_key),
     db: Session = Depends(get_db),
 ):
-    if payload.media:
-        raise HTTPException(
-            status_code=400,
-            detail="机器人接口暂不支持图片/视频，请仅提交文字内容",
-        )
     bot = _system_bot(db)
+    verified_media = verify_media_inputs(bot, payload.media)
     now = utcnow()
     post = Post(
         user_id=bot.id,
@@ -172,6 +174,8 @@ def bot_create_post(
         updated_at=now,
     )
     db.add(post)
+    db.flush()
+    add_post_media(db, post, verified_media, now)
     db.commit()
     fresh = get_post_or_none(db, post.id, include_hidden=True)
     assert fresh is not None
@@ -192,7 +196,7 @@ def bot_get_post(
 @router.patch("/posts/{post_id}")
 def bot_update_post(
     post_id: int,
-    payload: PostUpdateIn,
+    payload: BotPostUpdateIn,
     key: BotApiKey = Depends(get_current_bot_key),
     db: Session = Depends(get_db),
 ):
@@ -202,6 +206,11 @@ def bot_update_post(
         raise HTTPException(status_code=409, detail="这颗瓜已删除，无法编辑")
     if post.takedown_at is not None:
         raise HTTPException(status_code=409, detail="这颗瓜已被管理员下架，无法编辑")
+    removed_media_keys: list[str] = []
+    if "media" in payload.model_fields_set:
+        incoming_media = payload.media or []
+        verified_media = verify_media_inputs(bot, incoming_media)
+        removed_media_keys = replace_post_media(db, post, verified_media, utcnow())
     if payload.title is not None:
         post.title = payload.title
     if payload.content is not None:
@@ -212,6 +221,9 @@ def bot_update_post(
         post.tags = payload.tags
     post.updated_at = utcnow()
     db.commit()
+    if removed_media_keys and oss_storage.is_enabled():
+        for object_key in removed_media_keys:
+            oss_storage.delete_object(object_key)
     fresh = get_post_or_none(db, post.id, include_hidden=True)
     assert fresh is not None
     return {"post": _bot_post_dict(fresh, bot.id)}

@@ -1648,7 +1648,7 @@ export function AdminPage() {
                   <span className="bot-key-guide-label">接口手册</span>
                   <code>/api/bot/guide</code>
                 </div>
-                <p>支持查询、发布、读取、编辑、删除瓜贴；AI Agent 可直接读取 <code>/api/bot/guide</code> 获取完整调用手册；完整秘钥只在创建时显示一次，请妥善保存。</p>
+                <p>支持查询、发布、读取、编辑、删除瓜贴，并支持用同一把秘钥调用 <code>/api/uploads/presign</code> 上传图片 / 视频；AI Agent 可直接读取 <code>/api/bot/guide</code> 获取完整调用手册；完整秘钥只在创建时显示一次，请妥善保存。</p>
               </div>
 
               <div className="admin-table-wrap">

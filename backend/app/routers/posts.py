@@ -4,15 +4,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from .. import oss_storage
-from ..config import settings
-from ..constants import CATEGORY_MAP, MEDIA_KEY_RE
+from ..constants import CATEGORY_MAP
 from ..database import get_db
 from ..deps import get_current_user, get_current_user_optional
-from ..models import Follow, Post, PostBookmark, PostLike, PostMedia, User, utcnow
-from ..schemas import PostCreateIn, PostMediaIn, PostUpdateIn
+from ..models import Follow, Post, PostBookmark, PostLike, User, utcnow
+from ..schemas import PostCreateIn, PostUpdateIn
 from ..serializers import hot_score, serialize_post
-from ..services import get_post_or_none, viewer_sets
+from ..services import add_post_media, get_post_or_none, verify_media_inputs, viewer_sets
 
 router = APIRouter(prefix="/posts", tags=["posts"])
 
@@ -31,44 +29,6 @@ def _hydrate_post(
         include_content=include_content,
         guest=guest,
     )
-
-
-def _verify_media_inputs(
-    current: User, media_inputs: list[PostMediaIn]
-) -> list[tuple[PostMediaIn, dict]]:
-    if not media_inputs:
-        return []
-    if not oss_storage.is_enabled():
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="图片/视频上传服务尚未配置",
-        )
-    verified: list[tuple[PostMediaIn, dict]] = []
-    for item in media_inputs:
-        match = MEDIA_KEY_RE.fullmatch(item.object_key)
-        if not match or int(match.group(1)) != current.id:
-            raise HTTPException(status_code=403, detail="不能使用不属于你的媒体文件")
-        try:
-            info = oss_storage.head_object(item.object_key)
-        except oss_storage.StorageError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        if not info:
-            raise HTTPException(status_code=400, detail="有媒体文件尚未上传成功，请重新上传")
-        max_mb = (
-            settings.oss_max_image_mb
-            if item.media_type == "image"
-            else settings.oss_max_video_mb
-        )
-        size = int(info.get("size") or 0)
-        if size <= 0:
-            raise HTTPException(status_code=400, detail="媒体文件为空，请重新上传")
-        if size > max_mb * 1024 * 1024:
-            raise HTTPException(status_code=400, detail=f"媒体文件超过 {max_mb}MB 限制")
-        content_type = str(info.get("content_type") or "").lower()
-        if content_type and not content_type.startswith(f"{item.media_type}/"):
-            raise HTTPException(status_code=400, detail="媒体文件类型与声明不一致")
-        verified.append((item, info))
-    return verified
 
 
 @router.get("")
@@ -169,7 +129,7 @@ def create_post(
     db: Session = Depends(get_db),
     current: User = Depends(get_current_user),
 ):
-    verified_media = _verify_media_inputs(current, payload.media)
+    verified_media = verify_media_inputs(current, payload.media)
     now = utcnow()
     post = Post(
         user_id=current.id,
@@ -182,19 +142,7 @@ def create_post(
     )
     db.add(post)
     db.flush()
-    for index, (item, info) in enumerate(verified_media):
-        db.add(
-            PostMedia(
-                post_id=post.id,
-                object_key=item.object_key,
-                media_type=item.media_type,
-                mime_type=item.mime_type,
-                size_bytes=int(info.get("size") or item.size_bytes),
-                original_name=item.original_name,
-                sort_order=index,
-                created_at=now,
-            )
-        )
+    add_post_media(db, post, verified_media, now)
     db.commit()
     fresh = get_post_or_none(db, post.id)
     assert fresh is not None

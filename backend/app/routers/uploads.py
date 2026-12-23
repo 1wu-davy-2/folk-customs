@@ -13,7 +13,7 @@ from ..constants import (
     MAX_VIDEOS_PER_POST,
     VIDEO_MIME_EXT,
 )
-from ..deps import get_current_user
+from ..deps import get_current_uploader
 from ..models import User, utcnow
 from ..schemas import PresignUploadIn
 
@@ -40,8 +40,13 @@ def upload_config():
 @router.post("/presign")
 def presign_upload(
     payload: PresignUploadIn,
-    current: User = Depends(get_current_user),
+    current: User = Depends(get_current_uploader),
 ):
+    if current.is_system_bot and payload.purpose != "post":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="机器人秘钥仅支持上传帖子媒体",
+        )
     if not oss_storage.is_enabled():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

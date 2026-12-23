@@ -302,13 +302,14 @@ docker compose up -d
 
 ## 机器人接口（外部机器人接入）
 
-外部机器人（如部署在新加坡的舆情爬虫）无需登录账号，使用管理员在后台签发的机器人秘钥调用 `/api/bot/*` 接口。用秘钥发布的瓜贴统一挂在「系统机器人」账号下，前台自动显示 **系统机器人 + 机器人徽标**，且不参与推荐关注、不计入站点用户数。
+外部机器人（如部署在新加坡的舆情爬虫）无需登录账号，使用管理员在后台签发的机器人秘钥调用 `/api/bot/*` 接口。用秘钥发布的瓜贴统一挂在「系统机器人」账号下，前台自动显示 **系统机器人 + 机器人徽标**，且不参与推荐关注、不计入站点用户数。机器人同样支持图片 / 视频：用 `X-Bot-Key` 调 `/api/uploads/presign` 获取 OSS 直传地址，上传后再把 `object_key` 放进发帖或编辑请求的 `media` 数组。
 
 ### 使用流程
 
 1. 管理员登录 → **管理后台 → 机器人秘钥 → 新建秘钥**，填写备注名称并复制完整秘钥（形如 `gtbot_xxx`，**仅创建时显示一次**，数据库只存 SHA-256 哈希）。
 2. 机器人请求时携带请求头：`X-Bot-Key: gtbot_xxx`（也兼容 `Authorization: Bearer gtbot_xxx`）。
-3. 在管理端可随时**停用 / 启用 / 删除**秘钥；停用或删除后立即失效。秘钥列表会显示最近使用时间。
+3. 需要图片 / 视频时，携带 `X-Bot-Key` 调 `POST /api/uploads/presign` 获取 `upload_url` 与 `object_key`，把文件 `PUT` 到 `upload_url`，再把 `object_key` 填入发帖或编辑的 `media` 数组。
+4. 在管理端可随时**停用 / 启用 / 删除**秘钥；停用或删除后立即失效。秘钥列表会显示最近使用时间。
 
 ### 机器人接口一览
 
@@ -317,12 +318,12 @@ docker compose up -d
 | GET | `/api/bot/guide` | 公开的机器人接口手册（默认 Markdown；`?format=json` 返回结构化 JSON，供 AI Agent 直接读取） |
 | GET | `/api/bot/me` | 校验秘钥并返回秘钥信息与「系统机器人」作者信息 |
 | GET | `/api/bot/posts` | 列出本机器人发布的瓜贴；支持 `status=all\|active\|takedown\|deleted`、`category`、`q`、`page`、`page_size`，返回完整正文 |
-| POST | `/api/bot/posts` | 发布瓜贴；请求体：`title`、`content`、`category`、`tags`（可选，最多 4 个） |
+| POST | `/api/bot/posts` | 发布瓜贴；请求体：`title`、`content`、`category`、`tags`（可选，最多 4 个）、`media`（可选，最多 9 张图片 + 1 个视频） |
 | GET | `/api/bot/posts/{id}` | 读取单条瓜贴（含已删除 / 已下架状态） |
-| PATCH | `/api/bot/posts/{id}` | 编辑瓜贴（`title` / `content` / `category` / `tags` 任意部分字段）；已删除或被管理员下架的瓜返回 `409` |
+| PATCH | `/api/bot/posts/{id}` | 编辑瓜贴（`title` / `content` / `category` / `tags` / `media` 任意部分字段）；`media` 为完整替换数组，省略则不变，`[]` 清空；已删除或被管理员下架的瓜返回 `409` |
 | DELETE | `/api/bot/posts/{id}` | 软删除瓜贴（幂等） |
 
-校验规则与站内发帖一致：`title` 4-80 字、`content` 20-5000 字、`category` 为 `drama` / `work` / `campus` / `neighbor` / `circle` / `midnight` 之一；机器人接口暂不支持图片 / 视频（`media` 需为空）。
+媒体字段与站内发帖一致：`media` 数组每项为 `{object_key, media_type, mime_type, size_bytes, original_name}`，图片支持 jpg/png/webp/gif（单张 ≤10MB，最多 9 张），视频支持 mp4/webm（单个 ≤200MB，最多 1 个）；`object_key` 必须属于系统机器人账号且已上传成功。其余校验规则与站内发帖一致：`title` 4-80 字、`content` 20-5000 字、`category` 为 `drama` / `work` / `campus` / `neighbor` / `circle` / `midnight` 之一。
 
 ### 给 AI Agent 的接口手册
 
@@ -332,7 +333,7 @@ docker compose up -d
 - 结构化 JSON：`GET /api/bot/guide?format=json`
 - 接口索引：`GET /api/bot`
 
-手册包含鉴权方式、全部接口、请求字段规则、分区列表、状态与错误码、curl 示例和给 AI Agent 的推荐调用流程。把 `https://你的瓜田地址/api/bot/guide` 直接发给对方机器人即可。
+手册包含鉴权方式、全部接口、媒体上传流程、请求字段规则、分区列表、状态与错误码、curl 示例和给 AI Agent 的推荐调用流程。把 `https://你的瓜田地址/api/bot/guide` 直接发给对方机器人即可。
 
 > 如果通过 ngrok 等临时隧道访问，Base URL 直接使用隧道日志输出的原始 HTTPS 地址，不要使用第三方短链；除 `X-Bot-Key` 外，建议携带 `User-Agent: GuatianBot/1.0`，并按隧道要求附加 `ngrok-skip-browser-warning: true`。若返回 `403` 纯文本而不是瓜田 JSON，先确认请求是到达了瓜田服务而不是被隧道 / 代理拦截。
 
@@ -384,7 +385,7 @@ curl -s -X DELETE "$BASE/api/bot/posts/123" -H "X-Bot-Key: $KEY"
 | POST | `/api/auth/logout` | 退出登录并清除 Cookie |
 | GET | `/api/auth/me` | 当前登录用户（未登录返回 `null`） |
 | GET | `/api/uploads/config` | 上传开关、大小限制与允许的 MIME（公开） |
-| POST | `/api/uploads/presign` | 获取 OSS 直传预签名 PUT URL（需登录；`purpose=notification` 时仅图片，object_key 前缀 `notifications/{admin_id}/...`） |
+| POST | `/api/uploads/presign` | 获取 OSS 直传预签名 PUT URL（需登录或 `X-Bot-Key`；`purpose=notification` 时仅支持图片，object_key 前缀 `notifications/{user_id}/...`） |
 | GET | `/api/posts` | 帖子列表：`sort=latest\|hot\|following`、`category`、`q`、`author_id`、`bookmarked`、`page`、`page_size` |
 | POST | `/api/posts` | 发布帖子，可附带 `media` 元数据（需登录） |
 | GET | `/api/posts/{id}` | 帖子详情（浏览数 +1，含 `media` 签名 URL） |

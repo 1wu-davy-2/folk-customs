@@ -2077,13 +2077,15 @@ def test_bot_guide_is_public_and_machine_readable(client: TestClient):
     text = md.text
     for needle in (
         "X-Bot-Key",
+        "/api/uploads/presign",
         "/api/bot/me",
         "/api/bot/posts",
         "/api/bot/posts/{id}",
         "系统机器人",
         "circle",
         "20-5000",
-        "不支持图片",
+        "9 张图片",
+        "完整替换",
         "ngrok-skip-browser-warning",
     ):
         assert needle in text
@@ -2099,6 +2101,7 @@ def test_bot_guide_is_public_and_machine_readable(client: TestClient):
     paths = {item["path"] for item in guide["endpoints"]}
     assert {
         "/api/bot/guide",
+        "/api/uploads/presign",
         "/api/bot/me",
         "/api/bot/posts",
         "/api/bot/posts/{id}",
@@ -2110,7 +2113,9 @@ def test_bot_guide_is_public_and_machine_readable(client: TestClient):
     assert guide["payload_rules"]["content"]["min_length"] == 20
     assert guide["payload_rules"]["content"]["max_length"] == 5000
     assert guide["payload_rules"]["tags"]["max_count"] == 4
-    assert guide["payload_rules"]["media"]["supported"] is False
+    assert guide["payload_rules"]["media"]["supported"] is True
+    assert guide["payload_rules"]["media"]["max_images"] == 9
+    assert guide["payload_rules"]["media"]["max_videos"] == 1
     assert set(guide["post_status_values"]) == {"active", "takedown", "deleted"}
     assert guide["error_codes"]["401"]
     assert guide["error_codes"]["409"]
@@ -2263,7 +2268,7 @@ def test_bot_post_crud_and_public_author_display(client: TestClient):
     assert public_detail["title"] == "突发新闻热点更新版"
     assert public_detail["category"] == "work"
 
-    # 机器人接口不支持媒体文件
+    # 机器人接口支持媒体字段；媒体类型与扩展名不匹配时返回 422
     media_attempt = client.post(
         "/api/bot/posts",
         headers=headers,
@@ -2272,12 +2277,12 @@ def test_bot_post_crud_and_public_author_display(client: TestClient):
             "media": [
                 {
                     "object_key": "posts/1/2026/12/" + "a" * 32 + ".jpg",
-                    "media_type": "image",
+                    "media_type": "video",
                 }
             ],
         },
     )
-    assert media_attempt.status_code == 400
+    assert media_attempt.status_code == 422
 
     # 普通用户发的帖子不能被机器人秘钥读取 / 修改 / 删除
     register_and_verify(client, "普通人发帖", "human-post@example.com")
@@ -2336,3 +2341,144 @@ def test_bot_post_crud_and_public_author_display(client: TestClient):
     bot_admin_post = next(p for p in admin_posts if p["id"] == second_id)
     assert bot_admin_post["author"]["username"] == "系统机器人"
     assert bot_admin_post["author"]["is_bot"] is True
+
+
+def test_bot_media_presign_create_and_patch(client: TestClient, fake_oss):
+    login_admin(client)
+    created_key = client.post("/api/admin/bot-keys", json={"name": "媒体机器人"})
+    assert created_key.status_code == 201
+    raw_key = created_key.json()["key"]
+    headers = {"X-Bot-Key": raw_key}
+    client.post("/api/auth/logout")
+
+    image_payload = {
+        "filename": "现场图.png",
+        "content_type": "image/png",
+        "media_type": "image",
+        "size_bytes": 1234,
+    }
+    assert client.post("/api/uploads/presign", json=image_payload).status_code == 401
+
+    me = client.get("/api/bot/me", headers=headers).json()
+    bot_id = me["author"]["id"]
+    assert me["author"]["is_bot"] is True
+
+    presign1 = client.post("/api/uploads/presign", headers=headers, json=image_payload)
+    assert presign1.status_code == 200, presign1.text
+    key1 = presign1.json()["object_key"]
+    assert key1.startswith(f"posts/{bot_id}/") and key1.endswith(".png")
+
+    # Authorization: Bearer gtbot_... 同样可用
+    presign2 = client.post(
+        "/api/uploads/presign",
+        headers={"Authorization": f"Bearer {raw_key}"},
+        json={
+            "filename": "第二张.jpg",
+            "content_type": "image/jpeg",
+            "media_type": "image",
+            "size_bytes": 2345,
+        },
+    )
+    assert presign2.status_code == 200, presign2.text
+    key2 = presign2.json()["object_key"]
+
+    presign_video = client.post(
+        "/api/uploads/presign",
+        headers=headers,
+        json={
+            "filename": "现场视频.mp4",
+            "content_type": "video/mp4",
+            "media_type": "video",
+            "size_bytes": 4096,
+        },
+    )
+    assert presign_video.status_code == 200, presign_video.text
+    video_key = presign_video.json()["object_key"]
+
+    # 机器人秘钥不能申请通知图片上传
+    bad_purpose = client.post(
+        "/api/uploads/presign",
+        headers=headers,
+        json={**image_payload, "purpose": "notification"},
+    )
+    assert bad_purpose.status_code == 400
+
+    fake_oss["heads"].update(
+        {
+            key1: {"size": 1234, "content_type": "image/png"},
+            key2: {"size": 2345, "content_type": "image/jpeg"},
+            video_key: {"size": 4096, "content_type": "video/mp4"},
+        }
+    )
+
+    def media_item(key: str, media_type: str, mime_type: str, size: int, name: str) -> dict:
+        return {
+            "object_key": key,
+            "media_type": media_type,
+            "mime_type": mime_type,
+            "size_bytes": size,
+            "original_name": name,
+        }
+
+    item1 = media_item(key1, "image", "image/png", 1234, "现场图.png")
+    item2 = media_item(key2, "image", "image/jpeg", 2345, "第二张.jpg")
+    item_video = media_item(video_key, "video", "video/mp4", 4096, "现场视频.mp4")
+
+    created = client.post(
+        "/api/bot/posts",
+        headers=headers,
+        json={
+            "title": "机器人带图发帖测试",
+            "content": "这是一条至少二十个字的测试正文，用来验证机器人接口可以正常上传并发布图片和视频。",
+            "category": "circle",
+            "tags": ["媒体"],
+            "media": [item1, item_video],
+        },
+    )
+    assert created.status_code == 201, created.text
+    post = created.json()["post"]
+    post_id = post["id"]
+    assert post["author"]["username"] == "系统机器人"
+    assert [m["object_key"] for m in post["media"]] == [key1, video_key]
+    assert all(m["url"].endswith("?sig=get") for m in post["media"])
+
+    # PATCH media 为完整替换：保留旧图 + 增加第二张图
+    patched = client.patch(
+        f"/api/bot/posts/{post_id}",
+        headers=headers,
+        json={"title": "机器人带图发帖更新版", "media": [item1, item2, item_video]},
+    )
+    assert patched.status_code == 200, patched.text
+    patched_post = patched.json()["post"]
+    assert patched_post["title"] == "机器人带图发帖更新版"
+    assert [m["object_key"] for m in patched_post["media"]] == [key1, key2, video_key]
+
+    # 不传 media 时保持现有媒体不变
+    title_only = client.patch(
+        f"/api/bot/posts/{post_id}",
+        headers=headers,
+        json={"content": "只改正文内容，媒体列表应该保持不变，正文仍然超过二十个字用于通过校验。"},
+    )
+    assert title_only.status_code == 200
+    assert [m["object_key"] for m in title_only.json()["post"]["media"]] == [key1, key2, video_key]
+
+    # 不能引用其他用户名下的 object_key
+    foreign_key = f"posts/{bot_id + 1}/2026/12/{'b' * 32}.png"
+    assert (
+        client.patch(
+            f"/api/bot/posts/{post_id}",
+            headers=headers,
+            json={"media": [media_item(foreign_key, "image", "image/png", 100, "别人的图.png")]},
+        ).status_code
+        == 403
+    )
+
+    # 传 [] 清空媒体并清理被移除的 OSS 对象
+    cleared = client.patch(
+        f"/api/bot/posts/{post_id}",
+        headers=headers,
+        json={"media": []},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["post"]["media"] == []
+    assert set(fake_oss["deleted"]) == {key1, key2, video_key}
