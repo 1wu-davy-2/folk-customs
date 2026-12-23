@@ -1,4 +1,14 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -86,6 +96,8 @@ export function PublishPage() {
   const [uploadProgress, setUploadProgress] = useState<{ name: string; percent: number } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const mirrorRef = useRef<HTMLDivElement>(null);
+  const previewRef = useRef<HTMLElement>(null);
   const selectionRef = useRef<{ start: number; end: number } | null>(null);
   const previewUrlsRef = useRef<string[]>([]);
   const [caretRequest, setCaretRequest] = useState<{ pos: number } | null>(null);
@@ -154,6 +166,68 @@ export function PublishPage() {
   );
   const imageCount = media.filter((item) => item.media_type === 'image').length;
   const videoCount = media.filter((item) => item.media_type === 'video').length;
+
+  // 把正文里的【图1】/【视频1】包成高亮片段：镜像层垫在 textarea 下方，只负责画标记底色，
+  // 文字本身仍由 textarea 渲染，这样中文输入法、光标和选区都不受影响。
+  const highlightNodes = useMemo<ReactNode[]>(() => {
+    const nodes: ReactNode[] = [];
+    const pattern = /【(?:图|视频)\d+】/g;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(content)) !== null) {
+      if (match.index > lastIndex) nodes.push(content.slice(lastIndex, match.index));
+      nodes.push(
+        <span className="composer-token-mark" key={`${match.index}-${match[0]}`}>
+          {match[0]}
+        </span>,
+      );
+      lastIndex = match.index + match[0].length;
+    }
+    if (lastIndex < content.length) nodes.push(content.slice(lastIndex));
+    return nodes;
+  }, [content]);
+
+  // 正文输入框随内容自动长高，手机上不再出现“框里再套一层滚动条”。
+  const resizeTextarea = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+    const mirror = mirrorRef.current;
+    if (mirror) {
+      mirror.style.width = `${el.clientWidth}px`;
+      mirror.scrollTop = el.scrollTop;
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    resizeTextarea();
+  }, [content, resizeTextarea]);
+
+  useEffect(() => {
+    const onResize = () => resizeTextarea();
+    window.addEventListener('resize', onResize);
+    const el = textareaRef.current;
+    let observer: ResizeObserver | undefined;
+    let lastWidth = el?.clientWidth ?? 0;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        if (el.clientWidth !== lastWidth) {
+          lastWidth = el.clientWidth;
+          resizeTextarea();
+        }
+      });
+      observer.observe(el);
+    }
+    return () => {
+      window.removeEventListener('resize', onResize);
+      observer?.disconnect();
+    };
+  }, [resizeTextarea]);
+
+  const scrollToPreview = () => {
+    previewRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   const commitTagInput = () => {
     if (!tagInput.trim()) return;
@@ -320,6 +394,20 @@ export function PublishPage() {
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) {
       toast(nextErrors.title || nextErrors.category || nextErrors.content, 'info');
+      requestAnimationFrame(() => {
+        if (nextErrors.title) {
+          const el = document.getElementById('publish-title');
+          el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          (el as HTMLInputElement | null)?.focus({ preventScroll: true });
+        } else if (nextErrors.category) {
+          document
+            .getElementById('publish-category')
+            ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } else {
+          textareaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          textareaRef.current?.focus({ preventScroll: true });
+        }
+      });
       return;
     }
 
@@ -388,9 +476,15 @@ export function PublishPage() {
           <div className="form-section">
             <div className="form-label-row">
               <span className="form-label">放进哪个分区？</span>
-              {errors.category && <span className="field-error">{errors.category}</span>}
+              {errors.category ? (
+                <span className="field-error">{errors.category}</span>
+              ) : (
+                <span className="category-picked-hint">
+                  {selectedCategory ? `${selectedCategory.emoji} ${selectedCategory.label}` : '滑一滑选分区'}
+                </span>
+              )}
             </div>
-            <div className="category-choice-grid">
+            <div className="category-choice-grid" id="publish-category">
               {categories.map((cat) => (
                 <button
                   type="button"
@@ -427,29 +521,38 @@ export function PublishPage() {
             </div>
 
             <div className={cx('content-composer', errors.content && 'has-error')}>
-              <textarea
-                id="publish-content"
-                ref={textareaRef}
-                className="text-input text-input-content"
-                value={content}
-                onChange={(event) => {
-                  const next = event.target.value;
-                  setContent(next);
-                  selectionRef.current = {
-                    start: event.target.selectionStart,
-                    end: event.target.selectionEnd,
-                  };
-                  if (errors.content && plainContentLength(next) >= 20) {
-                    setErrors((prev) => ({ ...prev, content: '' }));
-                  }
-                }}
-                onSelect={rememberSelection}
-                onClick={rememberSelection}
-                onKeyUp={rememberSelection}
-                onBlur={rememberSelection}
-                placeholder={`发生了什么？后来怎么样了？\n\n试着写清楚起因、经过和那个让人“啊？”的瞬间。\n\n比如：\n“我搬进这套两居室的第一个星期，就发现室友有个怪习惯……”`}
-                rows={14}
-              />
+              <div className="composer-input-wrap">
+                <div className="composer-mirror" aria-hidden="true" ref={mirrorRef}>
+                  {highlightNodes}
+                  {'\u200B'}
+                </div>
+                <textarea
+                  id="publish-content"
+                  ref={textareaRef}
+                  className="text-input text-input-content"
+                  value={content}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setContent(next);
+                    selectionRef.current = {
+                      start: event.target.selectionStart,
+                      end: event.target.selectionEnd,
+                    };
+                    if (errors.content && plainContentLength(next) >= 20) {
+                      setErrors((prev) => ({ ...prev, content: '' }));
+                    }
+                  }}
+                  onScroll={(event) => {
+                    if (mirrorRef.current) mirrorRef.current.scrollTop = event.currentTarget.scrollTop;
+                  }}
+                  onSelect={rememberSelection}
+                  onClick={rememberSelection}
+                  onKeyUp={rememberSelection}
+                  onBlur={rememberSelection}
+                  placeholder={`发生了什么？后来怎么样了？\n\n试着写清楚起因、经过和那个让人“啊？”的瞬间。\n\n比如：\n“我搬进这套两居室的第一个星期，就发现室友有个怪习惯……”`}
+                  rows={6}
+                />
+              </div>
 
               {uploadConfig?.enabled ? (
                 <div className="composer-media">
@@ -545,13 +648,9 @@ export function PublishPage() {
                   )}
 
                   <p className="form-hint">
-                    最多 {uploadConfig.max_images} 张图片（单张 ≤ {uploadConfig.max_image_mb}MB）、
-                    {uploadConfig.max_videos} 个视频（≤ {uploadConfig.max_video_mb}MB），支持 JPG /
-                    PNG / WebP / GIF / MP4 / WebM。点「插入正文」会把【图1】这样的标记放进光标所在段落，
-                    正文按标记位置图文混排；没插入的媒体会附在正文末尾。
-                  </p>
-                  <p className="form-hint">
-                    附件会直接上传到阿里云 OSS，发布后以安全签名链接展示。
+                    最多 {uploadConfig.max_images} 图（单张 ≤ {uploadConfig.max_image_mb}MB）+{' '}
+                    {uploadConfig.max_videos} 视频（≤ {uploadConfig.max_video_mb}MB），支持 JPG / PNG / WebP
+                    / GIF / MP4 / WebM。点「插入正文」把【图1】放到光标所在段落，未插入的附在文末；附件直传阿里云 OSS。
                   </p>
                 </div>
               ) : (
@@ -620,7 +719,7 @@ export function PublishPage() {
           </div>
         </div>
 
-        <aside className="publish-side">
+        <aside className="publish-side" ref={previewRef}>
           <div className="publish-preview-wrap">
             <div className="preview-label">
               <Eye size={16} />
@@ -730,6 +829,22 @@ export function PublishPage() {
             )}
           </div>
         </aside>
+      </div>
+
+      <div className="publish-mobile-bar">
+        <button type="button" className="publish-mobile-preview" onClick={scrollToPreview}>
+          <Eye size={16} />
+          预览
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary publish-mobile-submit"
+          onClick={handleSubmit}
+          disabled={submitting || uploading}
+        >
+          <Send size={16} />
+          {uploading ? '附件上传中…' : submitting ? '正在端上桌…' : '发布新瓜'}
+        </button>
       </div>
     </div>
   );

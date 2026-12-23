@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel, field_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy import delete as sql_delete
@@ -9,10 +9,12 @@ from sqlalchemy.orm import Session, selectinload
 from .. import oss_storage
 from ..database import get_db
 from ..deps import get_current_admin
-from ..models import Comment, Post, PostBookmark, PostLike, User, utcnow
+from ..models import Comment, Notification, NotificationRead, Post, PostBookmark, PostLike, User, utcnow
+from ..schemas import NotificationCreateIn, NotificationUpdateIn
 from ..serializers import (
     serialize_admin_comment,
     serialize_admin_user,
+    serialize_notification,
     serialize_post,
 )
 from ..services import collect_comment_subtree, get_post_or_none, recompute_comment_count
@@ -436,3 +438,176 @@ def admin_restore_comment(
     comment_count = recompute_comment_count(db, root.post_id)
     db.commit()
     return {"ok": True, "comment_count": comment_count}
+
+
+# --------------------------------------------------------------------------- #
+# 弹窗提醒通知（管理端 CRUD / 启停）
+# --------------------------------------------------------------------------- #
+
+
+def _serialize_admin_notification(db: Session, notification: Notification) -> dict:
+    read_count = int(
+        db.scalar(
+            select(func.count())
+            .select_from(NotificationRead)
+            .where(NotificationRead.notification_id == notification.id)
+        )
+        or 0
+    )
+    creator_name: str | None = None
+    if notification.created_by is not None:
+        creator = db.get(User, notification.created_by)
+        creator_name = creator.username if creator is not None else None
+    return serialize_notification(
+        notification, read_count=read_count, created_by_name=creator_name
+    )
+
+
+@router.get("/notifications")
+def admin_list_notifications(
+    q: str | None = Query(None, max_length=80),
+    status_filter: str = Query("all", alias="status"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=50),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_admin),
+):
+    if status_filter not in {"all", "active", "inactive"}:
+        raise HTTPException(status_code=400, detail="未知的通知状态")
+
+    stmt = select(Notification)
+    if status_filter == "active":
+        stmt = stmt.where(Notification.is_active.is_(True))
+    elif status_filter == "inactive":
+        stmt = stmt.where(Notification.is_active.is_(False))
+    if q and q.strip():
+        like = f"%{q.strip().lower()}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(Notification.title).like(like),
+                func.lower(Notification.content).like(like),
+            )
+        )
+    stmt = stmt.order_by(Notification.created_at.desc(), Notification.id.desc())
+    notifications = list(db.scalars(stmt).all())
+
+    ids = [item.id for item in notifications]
+    read_counts: dict[int, int] = {}
+    if ids:
+        read_counts = dict(
+            db.execute(
+                select(NotificationRead.notification_id, func.count())
+                .where(NotificationRead.notification_id.in_(ids))
+                .group_by(NotificationRead.notification_id)
+            ).all()
+        )
+    creator_ids = {item.created_by for item in notifications if item.created_by is not None}
+    creator_names: dict[int, str] = {}
+    if creator_ids:
+        creator_names = dict(
+            db.execute(select(User.id, User.username).where(User.id.in_(creator_ids))).all()
+        )
+
+    items = [
+        serialize_notification(
+            item,
+            read_count=read_counts.get(item.id, 0),
+            created_by_name=creator_names.get(item.created_by),
+        )
+        for item in notifications
+    ]
+    return _paginate(items, page, page_size)
+
+
+@router.get("/notifications/{notification_id}")
+def admin_get_notification(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_admin),
+):
+    notification = db.get(Notification, notification_id)
+    if notification is None:
+        raise HTTPException(status_code=404, detail="通知不存在")
+    return {"notification": _serialize_admin_notification(db, notification)}
+
+
+@router.post("/notifications", status_code=status.HTTP_201_CREATED)
+def admin_create_notification(
+    payload: NotificationCreateIn,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_admin),
+):
+    notification = Notification(
+        title=payload.title,
+        content=payload.content,
+        level=payload.level,
+        is_active=payload.is_active,
+        created_by=current.id,
+    )
+    db.add(notification)
+    db.commit()
+    db.refresh(notification)
+    return {"notification": _serialize_admin_notification(db, notification)}
+
+
+@router.patch("/notifications/{notification_id}")
+def admin_update_notification(
+    notification_id: int,
+    payload: NotificationUpdateIn,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_admin),
+):
+    notification = db.get(Notification, notification_id)
+    if notification is None:
+        raise HTTPException(status_code=404, detail="通知不存在")
+    if payload.title is not None:
+        notification.title = payload.title
+    if payload.content is not None:
+        notification.content = payload.content
+    if payload.level is not None:
+        notification.level = payload.level
+    if payload.is_active is not None:
+        notification.is_active = payload.is_active
+    notification.updated_at = utcnow()
+    db.commit()
+    db.refresh(notification)
+    return {"notification": _serialize_admin_notification(db, notification)}
+
+
+@router.delete("/notifications/{notification_id}")
+def admin_delete_notification(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_admin),
+):
+    notification = db.get(Notification, notification_id)
+    if notification is None:
+        raise HTTPException(status_code=404, detail="通知不存在")
+    db.execute(sql_delete(NotificationRead).where(NotificationRead.notification_id == notification.id))
+    db.delete(notification)
+    db.commit()
+    return {"ok": True}
+
+
+class NotificationToggleIn(BaseModel):
+    is_active: bool | None = None
+
+
+@router.post("/notifications/{notification_id}/toggle")
+def admin_toggle_notification(
+    notification_id: int,
+    payload: NotificationToggleIn | None = Body(None),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_admin),
+):
+    notification = db.get(Notification, notification_id)
+    if notification is None:
+        raise HTTPException(status_code=404, detail="通知不存在")
+    if payload is not None and payload.is_active is not None:
+        notification.is_active = payload.is_active
+    else:
+        notification.is_active = not notification.is_active
+    notification.updated_at = utcnow()
+    db.commit()
+    db.refresh(notification)
+    return {"notification": _serialize_admin_notification(db, notification)}

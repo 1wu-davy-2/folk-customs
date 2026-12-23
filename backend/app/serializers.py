@@ -5,7 +5,7 @@ from typing import Any
 
 from . import oss_storage
 from .constants import CATEGORY_MAP, MEDIA_TOKEN_RE
-from .models import BotUser, Comment, Post, PostMedia, User, utcnow
+from .models import BotUser, Comment, Notification, Post, PostMedia, User, utcnow
 
 
 def iso(dt: datetime | None) -> str | None:
@@ -232,3 +232,33 @@ def hot_score(post: Post, now: datetime | None = None) -> float:
     age_hours = max((now - post.created_at).total_seconds() / 3600.0, 0.0)
     engagement = post.like_count * 3 + post.comment_count * 4 + post.view_count * 0.08 + 1
     return engagement / ((age_hours + 2) ** 0.45)
+
+
+def serialize_notification(
+    notification: Notification,
+    *,
+    read_count: int | None = None,
+    created_by_name: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": notification.id,
+        "title": notification.title,
+        "content": notification.content,
+        "level": notification.level,
+        "is_active": notification.is_active,
+        "created_by": notification.created_by,
+        "created_by_name": created_by_name,
+        "created_at": iso(notification.created_at),
+        "updated_at": iso(notification.updated_at),
+        "read_count": int(read_count or 0),
+    }
+
+
+def serialize_user_notification(notification: Notification) -> dict[str, Any]:
+    return {
+        "id": notification.id,
+        "title": notification.title,
+        "content": notification.content,
+        "level": notification.level,
+        "created_at": iso(notification.created_at),
+    }

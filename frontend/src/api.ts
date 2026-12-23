@@ -1,6 +1,9 @@
 import type {
   AdminComment,
   AdminList,
+  AdminNotification,
+  AdminNotificationList,
+  AdminNotificationPayload,
   AdminPost,
   AdminStats,
   AdminUser,
@@ -10,6 +13,7 @@ import type {
   MeResponse,
   MediaItem,
   Meta,
+  NotificationUnreadResponse,
   Post,
   PostList,
   PresignResponse,
@@ -239,6 +243,14 @@ export const api = {
         method: 'DELETE',
       }),
   },
+  notifications: {
+    unread: () => request<NotificationUnreadResponse>('/notifications/unread'),
+    markRead: (id: number) =>
+      request<{ ok: boolean; notification_id: number; already_read: boolean }>(
+        `/notifications/${id}/read`,
+        { method: 'POST' },
+      ),
+  },
   users: {
     profile: (id: number) => request<Profile>(`/users/${id}`),
     updateMe: (payload: { username?: string; bio?: string; avatar_color?: string; phone?: string }) =>
@@ -302,6 +314,30 @@ export const api = {
       }),
     hardDeleteComment: (id: number) =>
       request<{ ok: boolean }>(`/admin/comments/${id}`, { method: 'DELETE' }),
+    notifications: (params: {
+      q?: string;
+      status?: 'all' | 'active' | 'inactive';
+      page?: number;
+      page_size?: number;
+    }) => request<AdminNotificationList>(`/admin/notifications${postQuery(params)}`),
+    notification: (id: number) => request<{ notification: AdminNotification }>(`/admin/notifications/${id}`),
+    createNotification: (payload: AdminNotificationPayload) =>
+      request<{ notification: AdminNotification }>('/admin/notifications', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    updateNotification: (id: number, payload: Partial<AdminNotificationPayload>) =>
+      request<{ notification: AdminNotification }>(`/admin/notifications/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }),
+    deleteNotification: (id: number) =>
+      request<{ ok: boolean }>(`/admin/notifications/${id}`, { method: 'DELETE' }),
+    toggleNotification: (id: number, is_active?: boolean) =>
+      request<{ notification: AdminNotification }>(`/admin/notifications/${id}/toggle`, {
+        method: 'POST',
+        body: JSON.stringify(is_active === undefined ? {} : { is_active }),
+      }),
   },
 };
 

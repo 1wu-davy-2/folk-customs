@@ -16,6 +16,8 @@ from app.models import (
     BotUser,
     Comment,
     EmailCode,
+    Notification,
+    NotificationRead,
     Post,
     PostLike,
     RefreshToken,
@@ -1260,3 +1262,298 @@ def test_guest_comments_hidden_and_logged_in_visible(client: TestClient):
     assert member["locked"] is False
     assert member["total"] == 1
     assert member["items"][0]["id"] == root["id"]
+
+
+# --------------------------------------------------------------------------- #
+# D. 弹窗提醒通知（管理端 CRUD / 用户未读已读 / 幂等 / 用户隔离）
+# --------------------------------------------------------------------------- #
+
+
+def test_admin_notification_permission_guards(client: TestClient):
+    # 未登录 401
+    assert client.get("/api/admin/notifications").status_code == 401
+    assert (
+        client.post(
+            "/api/admin/notifications",
+            json={"title": "标题", "content": "正文", "level": "info"},
+        ).status_code
+        == 401
+    )
+    assert client.get("/api/admin/notifications/1").status_code == 401
+
+    # 普通登录用户 403
+    register_and_verify(client, "通知路人", "notif-user@example.com")
+    assert client.get("/api/admin/notifications").status_code == 403
+    assert client.get("/api/admin/notifications/1").status_code == 403
+    assert (
+        client.patch("/api/admin/notifications/1", json={"title": "改不动"}).status_code
+        == 403
+    )
+
+    # admin 正常访问空列表
+    client.post("/api/auth/logout")
+    login_admin(client)
+    listing = client.get("/api/admin/notifications")
+    assert listing.status_code == 200
+    body = listing.json()
+    assert body["items"] == []
+    assert body["total"] == 0
+    assert body["page"] == 1
+    assert body["page_size"] == 10
+    assert body["has_more"] is False
+
+
+def test_admin_notification_crud_validation_list_filters(client: TestClient):
+    login_admin(client)
+
+    # 校验：空标题 / 空正文 / 非法级别 / 超长标题 -> 422
+    bad_title = client.post(
+        "/api/admin/notifications",
+        json={"title": "   ", "content": "有效正文内容", "level": "info"},
+    )
+    assert bad_title.status_code == 422
+    assert bad_title.json()["detail"] == "请输入通知标题"
+
+    bad_content = client.post(
+        "/api/admin/notifications",
+        json={"title": "有效标题", "content": "   ", "level": "info"},
+    )
+    assert bad_content.status_code == 422
+    assert bad_content.json()["detail"] == "请输入通知正文"
+
+    bad_level = client.post(
+        "/api/admin/notifications",
+        json={"title": "有效标题", "content": "有效正文内容", "level": "critical"},
+    )
+    assert bad_level.status_code == 422
+    assert bad_level.json()["detail"] == "通知级别不正确"
+
+    too_long_title = client.post(
+        "/api/admin/notifications",
+        json={"title": "长" * 81, "content": "有效正文内容", "level": "info"},
+    )
+    assert too_long_title.status_code == 422
+
+    # 创建 2 条启用 + 1 条停用
+    created = client.post(
+        "/api/admin/notifications",
+        json={"title": "周末瓜田维护", "content": "本周日凌晨进行例行维护。", "level": "warning"},
+    )
+    assert created.status_code == 201
+    n1 = created.json()["notification"]
+    assert n1["title"] == "周末瓜田维护"
+    assert n1["content"] == "本周日凌晨进行例行维护。"
+    assert n1["level"] == "warning"
+    assert n1["is_active"] is True
+    assert n1["read_count"] == 0
+    assert n1["created_by"] is not None
+    assert n1["created_by_name"] == "admin"
+    assert n1["created_at"] and n1["updated_at"]
+
+    n2 = client.post(
+        "/api/admin/notifications",
+        json={"title": "本期喜报", "content": "大家踊跃发帖啦。", "level": "success"},
+    ).json()["notification"]
+    n3 = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "已停用公告",
+            "content": "这条不对外展示。",
+            "level": "info",
+            "is_active": False,
+        },
+    ).json()["notification"]
+
+    # 列表：all / active / inactive 筛选
+    all_list = client.get("/api/admin/notifications")
+    assert all_list.json()["total"] == 3
+    active = client.get("/api/admin/notifications?status=active")
+    assert active.json()["total"] == 2
+    assert {item["id"] for item in active.json()["items"]} == {n1["id"], n2["id"]}
+    inactive = client.get("/api/admin/notifications?status=inactive")
+    assert inactive.json()["total"] == 1
+    assert inactive.json()["items"][0]["id"] == n3["id"]
+
+    # q 模糊搜索标题 / 正文（忽略大小写）
+    q_title = client.get("/api/admin/notifications?q=维护")
+    assert q_title.json()["total"] == 1
+    assert q_title.json()["items"][0]["id"] == n1["id"]
+    q_content = client.get("/api/admin/notifications?q=例行维护")
+    assert q_content.json()["total"] == 1
+    q_none = client.get("/api/admin/notifications?q=不存在的关键词")
+    assert q_none.json()["total"] == 0
+
+    # 分页
+    page1 = client.get("/api/admin/notifications?page=1&page_size=2")
+    assert len(page1.json()["items"]) == 2
+    assert page1.json()["has_more"] is True
+    page2 = client.get("/api/admin/notifications?page=2&page_size=2")
+    assert len(page2.json()["items"]) == 1
+    assert page2.json()["has_more"] is False
+
+    # 详情
+    detail = client.get(f"/api/admin/notifications/{n1['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["notification"]["id"] == n1["id"]
+    assert client.get("/api/admin/notifications/9999").status_code == 404
+
+    # PATCH 部分更新
+    patched = client.patch(
+        f"/api/admin/notifications/{n1['id']}",
+        json={"title": "周末瓜田维护通知", "content": "更新后的正文", "level": "info"},
+    )
+    assert patched.status_code == 200
+    p = patched.json()["notification"]
+    assert p["title"] == "周末瓜田维护通知"
+    assert p["content"] == "更新后的正文"
+    assert p["level"] == "info"
+    assert client.patch("/api/admin/notifications/9999", json={"title": "x"}).status_code == 404
+
+    # toggle：不传 body 取反；显式设置状态
+    toggled = client.post(f"/api/admin/notifications/{n1['id']}/toggle")
+    assert toggled.status_code == 200
+    assert toggled.json()["notification"]["is_active"] is False
+    toggled_on = client.post(
+        f"/api/admin/notifications/{n1['id']}/toggle", json={"is_active": True}
+    )
+    assert toggled_on.json()["notification"]["is_active"] is True
+    assert client.post("/api/admin/notifications/9999/toggle").status_code == 404
+
+    # DELETE 物理删除后 404
+    deleted = client.delete(f"/api/admin/notifications/{n1['id']}")
+    assert deleted.status_code == 200
+    assert deleted.json()["ok"] is True
+    assert client.get(f"/api/admin/notifications/{n1['id']}").status_code == 404
+    assert client.delete("/api/admin/notifications/9999").status_code == 404
+
+
+def test_user_notification_unread_filtering_isolation_idempotent(client: TestClient):
+    login_admin(client)
+    n1 = client.post(
+        "/api/admin/notifications",
+        json={"title": "第一条公告", "content": "公告正文一", "level": "info"},
+    ).json()["notification"]
+    n2 = client.post(
+        "/api/admin/notifications",
+        json={"title": "第二条公告", "content": "公告正文二", "level": "success"},
+    ).json()["notification"]
+    n3 = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "停用公告",
+            "content": "不该出现在未读列表",
+            "level": "warning",
+            "is_active": False,
+        },
+    ).json()["notification"]
+
+    # 游客：返回全部启用通知，按创建顺序 ASC；停用不返回；不暴露 read_count/is_active
+    client.post("/api/auth/logout")
+    guest = client.get("/api/notifications/unread")
+    assert guest.status_code == 200
+    g_items = guest.json()["items"]
+    assert guest.json()["total"] == 2
+    assert [item["id"] for item in g_items] == [n1["id"], n2["id"]]
+    assert "read_count" not in g_items[0]
+    assert "is_active" not in g_items[0]
+    # 游客标记已读 -> 401
+    assert client.post(f"/api/notifications/{n1['id']}/read").status_code == 401
+
+    # 用户 A：看到两条启用
+    register_and_verify(client, "瓜友A", "notif-a@example.com")
+    a_unread = client.get("/api/notifications/unread")
+    assert [item["id"] for item in a_unread.json()["items"]] == [n1["id"], n2["id"]]
+
+    # 标记第一条已读
+    read1 = client.post(f"/api/notifications/{n1['id']}/read")
+    assert read1.status_code == 200
+    assert read1.json()["ok"] is True
+    assert read1.json()["notification_id"] == n1["id"]
+    assert read1.json()["already_read"] is False
+    a_after = client.get("/api/notifications/unread")
+    assert [item["id"] for item in a_after.json()["items"]] == [n2["id"]]
+
+    # 幂等：重复标记 200，already_read=True，reads 仅 1 行
+    read_again = client.post(f"/api/notifications/{n1['id']}/read")
+    assert read_again.status_code == 200
+    assert read_again.json()["already_read"] is True
+
+    with app.state.testing_session() as db:
+        rows = db.scalars(
+            select(NotificationRead).where(NotificationRead.notification_id == n1["id"])
+        ).all()
+        assert len(rows) == 1
+
+    # 标记不存在通知 -> 404
+    assert client.post("/api/notifications/9999/read").status_code == 404
+
+    # 用户 B 隔离：仍看到两条
+    client.post("/api/auth/logout")
+    register_and_verify(client, "瓜友B", "notif-b@example.com")
+    b_unread = client.get("/api/notifications/unread")
+    assert [item["id"] for item in b_unread.json()["items"]] == [n1["id"], n2["id"]]
+
+    # admin 列表 read_count：第一条为 1，其余为 0
+    client.post("/api/auth/logout")
+    login_admin(client)
+    listing = client.get("/api/admin/notifications")
+    by_id = {item["id"]: item for item in listing.json()["items"]}
+    assert by_id[n1["id"]]["read_count"] == 1
+    assert by_id[n2["id"]]["read_count"] == 0
+    assert by_id[n3["id"]]["read_count"] == 0
+
+
+def test_notification_toggle_visibility_and_cascade_cleanup(client: TestClient):
+    login_admin(client)
+    n1 = client.post(
+        "/api/admin/notifications",
+        json={"title": "可见公告", "content": "正文一", "level": "info"},
+    ).json()["notification"]
+    n2 = client.post(
+        "/api/admin/notifications",
+        json={"title": "待停用公告", "content": "正文二", "level": "info"},
+    ).json()["notification"]
+
+    # 用户 C 读掉 n1
+    register_and_verify(client, "瓜友C", "notif-c@example.com")
+    assert client.post(f"/api/notifications/{n1['id']}/read").status_code == 200
+    assert [item["id"] for item in client.get("/api/notifications/unread").json()["items"]] == [n2["id"]]
+
+    # 停用 n2：未读用户不再看到；n1 对未读用户仍可见
+    client.post("/api/auth/logout")
+    login_admin(client)
+    off = client.post(f"/api/admin/notifications/{n2['id']}/toggle", json={"is_active": False})
+    assert off.status_code == 200
+    assert off.json()["notification"]["is_active"] is False
+
+    client.post("/api/auth/logout")
+    register_and_verify(client, "瓜友D", "notif-d@example.com")
+    d_unread = client.get("/api/notifications/unread")
+    assert d_unread.json()["total"] == 1
+    assert [item["id"] for item in d_unread.json()["items"]] == [n1["id"]]
+
+    # 重新启用 n2 后，未读用户再次可见
+    client.post("/api/auth/logout")
+    login_admin(client)
+    on = client.post(f"/api/admin/notifications/{n2['id']}/toggle", json={"is_active": True})
+    assert on.status_code == 200
+    assert on.json()["notification"]["is_active"] is True
+
+    client.post("/api/auth/logout")
+    guest_unread = client.get("/api/notifications/unread")
+    assert guest_unread.json()["total"] == 2
+    assert [item["id"] for item in guest_unread.json()["items"]] == [n1["id"], n2["id"]]
+
+    # 删除 n1：详情 404，相关 notification_reads 级联清理
+    client.post("/api/auth/logout")
+    login_admin(client)
+    assert client.delete(f"/api/admin/notifications/{n1['id']}").status_code == 200
+    assert client.get(f"/api/admin/notifications/{n1['id']}").status_code == 404
+
+    with app.state.testing_session() as db:
+        remaining = db.scalar(
+            select(func.count()).select_from(NotificationRead).where(
+                NotificationRead.notification_id == n1["id"]
+            )
+        )
+        assert remaining == 0

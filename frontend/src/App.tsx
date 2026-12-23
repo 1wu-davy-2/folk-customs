@@ -9,6 +9,7 @@ import {
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
 import { MobileNav } from './components/MobileNav';
+import { NotificationPopup } from './components/NotificationPopup';
 import { PageLoader } from './components/Skeleton';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider } from './context/ToastContext';
@@ -117,6 +118,7 @@ function AppLayout() {
       </div>
       {!hideChrome && <Footer />}
       {!hideChrome && <MobileNav />}
+      {!hideChrome && <NotificationPopup />}
     </div>
   );
 }

@@ -404,3 +404,78 @@ class CommentCreateIn(BaseModel):
         if len(value) > 500:
             raise ValueError("评论最多 500 个字符")
         return value
+
+
+NOTIFICATION_LEVELS = {"info", "success", "warning"}
+
+
+def _clean_notification_title(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("请输入通知标题")
+    value = value.strip()
+    if not value:
+        raise ValueError("请输入通知标题")
+    if len(value) > 80:
+        raise ValueError("标题最多 80 个字符")
+    return value
+
+
+def _clean_notification_content(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValueError("请输入通知正文")
+    value = value.strip()
+    if not value:
+        raise ValueError("请输入通知正文")
+    if len(value) > 2000:
+        raise ValueError("正文最多 2000 个字符")
+    return value
+
+
+def _clean_notification_level(value: object) -> str:
+    if not isinstance(value, str) or value not in NOTIFICATION_LEVELS:
+        raise ValueError("通知级别不正确")
+    return value
+
+
+class NotificationCreateIn(BaseModel):
+    title: str
+    content: str
+    level: str = "info"
+    is_active: bool = True
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        return _clean_notification_title(value)
+
+    @field_validator("content")
+    @classmethod
+    def validate_content(cls, value: str) -> str:
+        return _clean_notification_content(value)
+
+    @field_validator("level")
+    @classmethod
+    def validate_level(cls, value: str) -> str:
+        return _clean_notification_level(value)
+
+
+class NotificationUpdateIn(BaseModel):
+    title: str | None = None
+    content: str | None = None
+    level: str | None = None
+    is_active: bool | None = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str | None) -> str | None:
+        return None if value is None else _clean_notification_title(value)
+
+    @field_validator("content")
+    @classmethod
+    def validate_content(cls, value: str | None) -> str | None:
+        return None if value is None else _clean_notification_content(value)
+
+    @field_validator("level")
+    @classmethod
+    def validate_level(cls, value: str | None) -> str | None:
+        return None if value is None else _clean_notification_level(value)

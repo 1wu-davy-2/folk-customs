@@ -3,11 +3,16 @@ import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
   Ban,
+  Bell,
   Bot,
   FileText,
   LayoutDashboard,
   LogOut,
   MessageSquare,
+  Pencil,
+  Plus,
+  Power,
+  PowerOff,
   RotateCcw,
   Search,
   Shield,
@@ -25,15 +30,18 @@ import { useToast } from '../context/ToastContext';
 import type {
   AdminComment,
   AdminList,
+  AdminNotification,
   AdminPost,
   AdminStats,
   AdminUser,
+  NotificationLevel,
 } from '../types';
 import { cx, excerptOf, formatCount, formatDate, formatRelativeTime, getErrorMessage } from '../utils';
 
-type AdminTab = 'overview' | 'users' | 'posts' | 'comments';
+type AdminTab = 'overview' | 'users' | 'posts' | 'comments' | 'notifications';
 type PostStatusFilter = 'all' | 'active' | 'takedown' | 'deleted';
 type CommentStatusFilter = 'all' | 'active' | 'deleted';
+type NotifStatusFilter = 'all' | 'active' | 'inactive';
 
 type ConfirmState =
   | { kind: 'user'; user: AdminUser }
@@ -41,11 +49,26 @@ type ConfirmState =
       kind: 'post-soft' | 'post-restore' | 'post-hard' | 'post-takedown' | 'post-untakedown';
       post: AdminPost;
     }
-  | { kind: 'comment-soft' | 'comment-restore' | 'comment-hard'; comment: AdminComment };
+  | { kind: 'comment-soft' | 'comment-restore' | 'comment-hard'; comment: AdminComment }
+  | { kind: 'notification-delete'; notification: AdminNotification };
+
+interface NotifFormState {
+  title: string;
+  content: string;
+  level: NotificationLevel;
+  is_active: boolean;
+}
 
 const POST_PAGE_SIZE = 10;
 const USER_PAGE_SIZE = 20;
 const COMMENT_PAGE_SIZE = 20;
+const NOTIF_PAGE_SIZE = 10;
+
+const NOTIF_LEVEL_OPTIONS: { value: NotificationLevel; label: string }[] = [
+  { value: 'info', label: '通知' },
+  { value: 'success', label: '喜报' },
+  { value: 'warning', label: '重要提醒' },
+];
 
 export function AdminPage() {
   const { user, logout } = useAuth();
@@ -76,6 +99,23 @@ export function AdminPage() {
   const [commentQuery, setCommentQuery] = useState('');
   const [commentStatus, setCommentStatus] = useState<CommentStatusFilter>('all');
   const [commentPage, setCommentPage] = useState(1);
+
+  const [notifications, setNotifications] = useState<AdminList<AdminNotification> | null>(null);
+  const [notificationsLoading, setNotificationsLoading] = useState(false);
+  const [notifInput, setNotifInput] = useState('');
+  const [notifQuery, setNotifQuery] = useState('');
+  const [notifStatus, setNotifStatus] = useState<NotifStatusFilter>('all');
+  const [notifPage, setNotifPage] = useState(1);
+
+  const [notifModal, setNotifModal] = useState<{ mode: 'create' } | { mode: 'edit'; notification: AdminNotification } | null>(null);
+  const [notifForm, setNotifForm] = useState<NotifFormState>({
+    title: '',
+    content: '',
+    level: 'info',
+    is_active: true,
+  });
+  const [notifFormError, setNotifFormError] = useState('');
+  const [notifSaving, setNotifSaving] = useState(false);
 
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -120,6 +160,15 @@ export function AdminPage() {
     }, 300);
     return () => window.clearTimeout(t);
   }, [commentInput]);
+
+  // 通知搜索防抖
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setNotifQuery(notifInput.trim());
+      setNotifPage(1);
+    }, 300);
+    return () => window.clearTimeout(t);
+  }, [notifInput]);
 
   // 用户列表
   useEffect(() => {
@@ -181,6 +230,26 @@ export function AdminPage() {
     };
   }, [commentQuery, commentStatus, commentPage, toast]);
 
+  // 通知列表
+  useEffect(() => {
+    let cancelled = false;
+    setNotificationsLoading(true);
+    api.admin
+      .notifications({ q: notifQuery, status: notifStatus, page: notifPage, page_size: NOTIF_PAGE_SIZE })
+      .then((res) => {
+        if (!cancelled) setNotifications(res);
+      })
+      .catch((err) => {
+        if (!cancelled) toast(getErrorMessage(err), 'error');
+      })
+      .finally(() => {
+        if (!cancelled) setNotificationsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [notifQuery, notifStatus, notifPage, toast]);
+
   const refreshUsers = useCallback(async () => {
     try {
       const res = await api.admin.users({ q: userQuery, page: userPage, page_size: USER_PAGE_SIZE });
@@ -218,6 +287,20 @@ export function AdminPage() {
     }
   }, [commentQuery, commentStatus, commentPage, toast]);
 
+  const refreshNotifications = useCallback(async () => {
+    try {
+      const res = await api.admin.notifications({
+        q: notifQuery,
+        status: notifStatus,
+        page: notifPage,
+        page_size: NOTIF_PAGE_SIZE,
+      });
+      setNotifications(res);
+    } catch (err) {
+      toast(getErrorMessage(err), 'error');
+    }
+  }, [notifQuery, notifStatus, notifPage, toast]);
+
   const handleLogout = async () => {
     try {
       await logout();
@@ -227,6 +310,88 @@ export function AdminPage() {
       toast('退出登录失败，请再试一次', 'error');
     }
   };
+
+  const openCreateNotif = () => {
+    setNotifForm({ title: '', content: '', level: 'info', is_active: true });
+    setNotifFormError('');
+    setNotifModal({ mode: 'create' });
+  };
+
+  const openEditNotif = (notification: AdminNotification) => {
+    setNotifForm({
+      title: notification.title,
+      content: notification.content,
+      level: notification.level,
+      is_active: notification.is_active,
+    });
+    setNotifFormError('');
+    setNotifModal({ mode: 'edit', notification });
+  };
+
+  const closeNotifModal = () => {
+    if (notifSaving) return;
+    setNotifModal(null);
+    setNotifFormError('');
+  };
+
+  const submitNotif = async () => {
+    const title = notifForm.title.trim();
+    const content = notifForm.content.trim();
+    if (!title) {
+      setNotifFormError('请输入通知标题');
+      return;
+    }
+    if (title.length > 80) {
+      setNotifFormError('标题最多 80 个字符');
+      return;
+    }
+    if (!content) {
+      setNotifFormError('请输入通知正文');
+      return;
+    }
+    if (content.length > 2000) {
+      setNotifFormError('正文最多 2000 个字符');
+      return;
+    }
+    setNotifSaving(true);
+    try {
+      const payload = { title, content, level: notifForm.level, is_active: notifForm.is_active };
+      if (notifModal?.mode === 'edit') {
+        await api.admin.updateNotification(notifModal.notification.id, payload);
+        toast('通知已更新');
+      } else {
+        await api.admin.createNotification(payload);
+        toast('通知已发布');
+      }
+      setNotifModal(null);
+      await refreshNotifications();
+    } catch (err) {
+      toast(getErrorMessage(err), 'error');
+    } finally {
+      setNotifSaving(false);
+    }
+  };
+
+  const handleToggleNotif = async (notification: AdminNotification) => {
+    try {
+      await api.admin.toggleNotification(notification.id);
+      toast(notification.is_active ? '通知已停用' : '通知已启用');
+      await refreshNotifications();
+    } catch (err) {
+      toast(getErrorMessage(err), 'error');
+    }
+  };
+
+  // 通知表单模态：Esc 关闭
+  useEffect(() => {
+    if (!notifModal) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !notifSaving) closeNotifModal();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notifModal, notifSaving]);
 
   const handleConfirm = async () => {
     if (!confirm) return;
@@ -288,6 +453,11 @@ export function AdminPage() {
           toast('评论已彻底删除');
           await refreshComments();
           await loadStats();
+          break;
+        case 'notification-delete':
+          await api.admin.deleteNotification(confirm.notification.id);
+          toast('通知已删除');
+          await refreshNotifications();
           break;
       }
       setConfirm(null);
@@ -359,6 +529,12 @@ export function AdminPage() {
           description: '该评论及其后代回复将被物理删除，无法恢复。',
           confirmText: '彻底删除',
         };
+      case 'notification-delete':
+        return {
+          title: '删除这条通知？',
+          description: `「${confirm.notification.title}」将被物理删除，同时清除所有用户的已读记录，无法恢复。`,
+          confirmText: '彻底删除',
+        };
     }
   }, [confirm]);
 
@@ -367,6 +543,7 @@ export function AdminPage() {
     { key: 'users', label: '用户管理', icon: Users },
     { key: 'posts', label: '帖子管理', icon: FileText },
     { key: 'comments', label: '评论管理', icon: MessageSquare },
+    { key: 'notifications', label: '通知管理', icon: Bell },
   ];
 
   const renderPager = (
@@ -412,6 +589,11 @@ export function AdminPage() {
     setCommentPage(1);
   };
 
+  const onNotifStatusChange = (v: NotifStatusFilter) => {
+    setNotifStatus(v);
+    setNotifPage(1);
+  };
+
   const renderPostStatusFilter = (
     value: PostStatusFilter,
     onChange: (v: PostStatusFilter) => void,
@@ -442,6 +624,22 @@ export function AdminPage() {
       <option value="all">全部状态</option>
       <option value="active">正常</option>
       <option value="deleted">已删除</option>
+    </select>
+  );
+
+  const renderNotifStatusFilter = (
+    value: NotifStatusFilter,
+    onChange: (v: NotifStatusFilter) => void,
+  ) => (
+    <select
+      className="admin-select"
+      value={value}
+      onChange={(event) => onChange(event.target.value as NotifStatusFilter)}
+      aria-label="通知状态筛选"
+    >
+      <option value="all">全部状态</option>
+      <option value="active">启用中</option>
+      <option value="inactive">已停用</option>
     </select>
   );
 
@@ -860,8 +1058,220 @@ export function AdminPage() {
               {renderPager(comments, commentPage, setCommentPage, commentsLoading)}
             </section>
           )}
+
+          {tab === 'notifications' && (
+            <section className="admin-panel">
+              <div className="admin-panel-head">
+                <h1 className="admin-title">通知管理</h1>
+                <div className="admin-toolbar">
+                  <div className="admin-search">
+                    <Search size={16} aria-hidden="true" />
+                    <input
+                      value={notifInput}
+                      onChange={(event) => setNotifInput(event.target.value)}
+                      placeholder="搜索通知标题 / 正文"
+                      maxLength={80}
+                      aria-label="搜索通知"
+                    />
+                  </div>
+                  {renderNotifStatusFilter(notifStatus, onNotifStatusChange)}
+                  <button type="button" className="btn btn-primary btn-small" onClick={openCreateNotif}>
+                    <Plus size={15} aria-hidden="true" />
+                    新建通知
+                  </button>
+                </div>
+              </div>
+
+              <div className="admin-table-wrap">
+                <table className="admin-table">
+                  <thead>
+                    <tr>
+                      <th>标题</th>
+                      <th>级别</th>
+                      <th>状态</th>
+                      <th>已读人数</th>
+                      <th>更新时间</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {notificationsLoading ? (
+                      <tr>
+                        <td colSpan={6} className="admin-table-empty">加载中…</td>
+                      </tr>
+                    ) : !notifications || notifications.items.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="admin-table-empty">暂无匹配的通知</td>
+                      </tr>
+                    ) : (
+                      notifications.items.map((n) => (
+                        <tr key={n.id} className={cx(!n.is_active && 'row-deleted')}>
+                          <td>
+                            <span className="admin-cell-title">{n.title}</span>
+                            {n.content && (
+                              <span className="admin-cell-excerpt">{excerptOf(n.content, 60)}</span>
+                            )}
+                          </td>
+                          <td>
+                            {n.level === 'success' ? (
+                              <span className="badge-level-success">喜报</span>
+                            ) : n.level === 'warning' ? (
+                              <span className="badge-level-warning">重要提醒</span>
+                            ) : (
+                              <span className="badge-level-info">通知</span>
+                            )}
+                          </td>
+                          <td>
+                            {n.is_active ? (
+                              <span className="badge-active">启用中</span>
+                            ) : (
+                              <span className="badge-inactive">已停用</span>
+                            )}
+                          </td>
+                          <td className="admin-cell-num">{formatCount(n.read_count)}</td>
+                          <td className="admin-cell-muted" title={formatDate(n.updated_at)}>
+                            {formatRelativeTime(n.updated_at)}
+                          </td>
+                          <td>
+                            <div className="admin-row-actions">
+                              <button
+                                type="button"
+                                className="admin-action admin-action-safe"
+                                onClick={() => openEditNotif(n)}
+                              >
+                                <Pencil size={15} />
+                                编辑
+                              </button>
+                              <button
+                                type="button"
+                                className="admin-action admin-action-safe"
+                                onClick={() => handleToggleNotif(n)}
+                              >
+                                {n.is_active ? <PowerOff size={15} /> : <Power size={15} />}
+                                {n.is_active ? '停用' : '启用'}
+                              </button>
+                              <button
+                                type="button"
+                                className="admin-action admin-action-danger"
+                                onClick={() => setConfirm({ kind: 'notification-delete', notification: n })}
+                              >
+                                <Trash2 size={15} />
+                                删除
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              {renderPager(notifications, notifPage, setNotifPage, notificationsLoading)}
+            </section>
+          )}
         </main>
       </div>
+
+      {notifModal && (
+        <div
+          className="modal-overlay"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !notifSaving) closeNotifModal();
+          }}
+        >
+          <div className="edit-dialog" role="dialog" aria-modal="true" aria-labelledby="notif-modal-title">
+            <div className="edit-dialog-head">
+              <h3 id="notif-modal-title">{notifModal.mode === 'edit' ? '编辑通知' : '新建通知'}</h3>
+              <p>发布后将对站内游客与登录用户展示。</p>
+            </div>
+            <form
+              className="admin-notif-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submitNotif();
+              }}
+            >
+              <div className="field">
+                <label htmlFor="notif-title">标题</label>
+                <input
+                  id="notif-title"
+                  className="text-input"
+                  value={notifForm.title}
+                  onChange={(event) => setNotifForm((f) => ({ ...f, title: event.target.value }))}
+                  maxLength={80}
+                  placeholder="请输入通知标题"
+                  required
+                />
+                <span className="field-hint">{notifForm.title.trim().length} / 80</span>
+              </div>
+
+              <div className="field">
+                <label htmlFor="notif-content">正文</label>
+                <textarea
+                  id="notif-content"
+                  className="text-input"
+                  rows={5}
+                  value={notifForm.content}
+                  onChange={(event) => setNotifForm((f) => ({ ...f, content: event.target.value }))}
+                  maxLength={2000}
+                  placeholder="请输入通知正文"
+                  required
+                />
+                <span className="field-hint">{notifForm.content.trim().length} / 2000</span>
+              </div>
+
+              <div className="field">
+                <label htmlFor="notif-level">级别</label>
+                <select
+                  id="notif-level"
+                  className="admin-select"
+                  value={notifForm.level}
+                  onChange={(event) =>
+                    setNotifForm((f) => ({ ...f, level: event.target.value as NotificationLevel }))
+                  }
+                >
+                  {NOTIF_LEVEL_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field switch-row">
+                <label htmlFor="notif-active">启用通知</label>
+                <span className="switch">
+                  <input
+                    id="notif-active"
+                    type="checkbox"
+                    checked={notifForm.is_active}
+                    onChange={(event) =>
+                      setNotifForm((f) => ({ ...f, is_active: event.target.checked }))
+                    }
+                  />
+                  <span className="switch-track" aria-hidden="true" />
+                </span>
+              </div>
+
+              {notifFormError && (
+                <div className="form-error" role="alert">
+                  {notifFormError}
+                </div>
+              )}
+
+              <div className="edit-actions">
+                <button type="button" className="btn btn-soft" onClick={closeNotifModal} disabled={notifSaving}>
+                  取消
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={notifSaving}>
+                  {notifSaving ? '保存中…' : notifModal.mode === 'edit' ? '保存修改' : '发布通知'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       <ConfirmDialog
         open={Boolean(confirm)}

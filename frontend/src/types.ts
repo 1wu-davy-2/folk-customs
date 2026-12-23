@@ -227,3 +227,48 @@ export interface AdminList<T> {
   page_size: number;
   has_more: boolean;
 }
+
+// ============ 通知 ============
+
+export type NotificationLevel = 'info' | 'success' | 'warning';
+
+export interface UserNotification {
+  id: number;
+  title: string;
+  content: string;
+  level: NotificationLevel;
+  created_at: string;
+}
+
+export interface NotificationUnreadResponse {
+  items: UserNotification[];
+  total: number;
+}
+
+export interface AdminNotification {
+  id: number;
+  title: string;
+  content: string;
+  level: NotificationLevel;
+  is_active: boolean;
+  created_by: number | null;
+  created_by_name?: string | null;
+  created_at: string;
+  updated_at: string;
+  read_count: number;
+}
+
+export interface AdminNotificationPayload {
+  title: string;
+  content: string;
+  level: NotificationLevel;
+  is_active: boolean;
+}
+
+export interface AdminNotificationList {
+  items: AdminNotification[];
+  total: number;
+  page: number;
+  page_size: number;
+  has_more: boolean;
+}
