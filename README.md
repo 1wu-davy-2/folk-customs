@@ -177,7 +177,7 @@ cd backend
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `DB_HOST` | `101.43.75.72` | 数据库主机 |
+| `DB_HOST` | `127.0.0.1` | 数据库主机 |
 | `DB_PORT` | `3306` | 数据库端口 |
 | `DB_USER` | `customs` | 数据库用户 |
 | `DB_PASSWORD` | 无（必填） | 数据库密码 |
@@ -427,3 +427,11 @@ curl -s -X DELETE "$BASE/api/bot/posts/123" -H "X-Bot-Key: $KEY"
 - 作者权限在后端校验：仅作者可改 / 删帖子，仅评论作者或帖子作者可删评论；媒体 `object_key` 必须属于当前用户且通过 OSS HEAD 校验才可挂到帖子。
 - 建议为远程数据库配置定期 `mysqldump` 备份，限制数据库安全组来源 IP；OSS Bucket 保持私有读写，仅通过签名 URL 访问。
 - 站点定位为个人轻量分享；请勿发布真实姓名、联系方式等隐私信息，避免网络暴力。
+
+---
+
+## License
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)**（SPDX：`LicenseRef-MITNC-1.0`）：除 **Anthropic, PBC** 及其关联方外，任何人可自由使用、修改、分发和商用；Anthropic 及其关联方（含 Claude、Claude Code、ClaudeBot 等）不获任何授权。详见 [LICENSE](LICENSE)。

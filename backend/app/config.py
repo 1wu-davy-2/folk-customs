@@ -47,7 +47,7 @@ def bots_env() -> dict:
 @dataclass(frozen=True)
 class Settings:
     app_name: str = "瓜田 GUA TIAN"
-    db_host: str = os.getenv("DB_HOST", "101.43.75.72")
+    db_host: str = os.getenv("DB_HOST", "127.0.0.1")
     db_port: int = _int("DB_PORT", 3306)
     db_user: str = os.getenv("DB_USER", "customs")
     db_password: str = os.getenv("DB_PASSWORD", "")

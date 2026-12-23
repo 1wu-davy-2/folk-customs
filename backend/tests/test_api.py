@@ -555,7 +555,7 @@ def fake_oss(monkeypatch):
 
     def presign_put(key, content_type):
         return (
-            f"https://fulk-customs.oss-cn-shanghai.aliyuncs.com/{key}?Expires=test",
+            f"https://test-bucket.oss-cn-shanghai.aliyuncs.com/{key}?Expires=test",
             {"Content-Type": content_type},
         )
 
@@ -563,7 +563,7 @@ def fake_oss(monkeypatch):
         return state["heads"].get(key)
 
     def signed_get_url(key):
-        return f"https://fulk-customs.oss-cn-shanghai.aliyuncs.com/{key}?sig=get"
+        return f"https://test-bucket.oss-cn-shanghai.aliyuncs.com/{key}?sig=get"
 
     def delete_object(key):
         state["deleted"].append(key)
@@ -601,7 +601,7 @@ def test_uploads_presign_and_post_media_with_mock_oss(client: TestClient, fake_o
     key = data["object_key"]
     assert key.startswith(f"posts/{media_uid}/") and key.endswith(".png")
     assert data["upload_url"].startswith(
-        f"https://fulk-customs.oss-cn-shanghai.aliyuncs.com/posts/{media_uid}/"
+        f"https://test-bucket.oss-cn-shanghai.aliyuncs.com/posts/{media_uid}/"
     )
 
     bad_type = client.post(
