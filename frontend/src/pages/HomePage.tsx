@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
@@ -14,6 +14,13 @@ import {
   Users,
 } from 'lucide-react';
 import { api } from '../api';
+import {
+  feedCacheKey,
+  getFeedCache,
+  isFeedFresh,
+  setFeedCache,
+  setFeedNavList,
+} from '../navigationState';
 import { Avatar } from '../components/Brand';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { HeroArt } from '../components/HeroArt';
@@ -41,21 +48,32 @@ export function HomePage() {
   const sort = ['latest', 'hot', 'following'].includes(rawSort) ? rawSort : 'latest';
   const category = searchParams.get('category') || '';
   const q = (searchParams.get('q') || '').trim();
+  const userId = user ? String(user.id) : 'guest';
+  const cacheKey = feedCacheKey({ sort, category, q, userId });
+  const cached = getFeedCache(cacheKey);
 
-  const [meta, setMeta] = useState<Meta | null>(null);
-  const [posts, setPosts] = useState<Post[]>([]);
-  const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
-  const [hasMore, setHasMore] = useState(false);
-  const [loading, setLoading] = useState(true);
+  // 记录当前状态属于哪个缓存键，避免把新分区的空状态写回旧缓存
+  const stateKeyRef = useRef<string | null>(cached ? cacheKey : null);
+
+  const [meta, setMeta] = useState<Meta | null>(cached?.meta ?? null);
+  const [posts, setPosts] = useState<Post[]>(cached?.posts ?? []);
+  const [total, setTotal] = useState(cached?.total ?? 0);
+  const [page, setPage] = useState(cached?.page ?? 1);
+  const [hasMore, setHasMore] = useState(cached?.hasMore ?? false);
+  const [loading, setLoading] = useState(!cached);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState('');
   const [error, setError] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
-  const [hotPosts, setHotPosts] = useState<Post[]>([]);
-  const [suggestions, setSuggestions] = useState<SuggestedUser[]>([]);
+  const [hotPosts, setHotPosts] = useState<Post[]>(cached?.hotPosts ?? []);
+  const [suggestions, setSuggestions] = useState<SuggestedUser[]>(cached?.suggestions ?? []);
   const [followingBusy, setFollowingBusy] = useState<number | null>(null);
   const [postToDelete, setPostToDelete] = useState<Post | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const loadingMoreRef = useRef(false);
+  const activeKeyRef = useRef(cacheKey);
+  activeKeyRef.current = cacheKey;
 
   useEffect(() => {
     let cancelled = false;
@@ -99,6 +117,7 @@ export function HomePage() {
 
   useEffect(() => {
     if (sort === 'following' && !user) {
+      stateKeyRef.current = null;
       setPosts([]);
       setTotal(0);
       setHasMore(false);
@@ -106,28 +125,50 @@ export function HomePage() {
       setError('');
       return;
     }
+    const current = getFeedCache(cacheKey);
+    setLoadMoreError('');
+    if (current && isFeedFresh(current)) {
+      // 命中新缓存：直接复用已有状态，不发请求、不显示骨架屏，保证返回时高度一致
+      stateKeyRef.current = cacheKey;
+      setPosts(current.posts);
+      setTotal(current.total);
+      setPage(current.page);
+      setHasMore(current.hasMore);
+      setHotPosts(current.hotPosts);
+      setMeta(current.meta);
+      setSuggestions(current.suggestions);
+      setLoading(false);
+      setError('');
+      return;
+    }
     let cancelled = false;
-    setLoading(true);
+    // 缓存过期：后台静默刷新，不清空已有列表（避免高度抖动）；无缓存时才显示骨架屏
+    if (!current) setLoading(true);
     setError('');
+    // 已加载多页时按已加载数量刷新，避免返回后列表被缩减到第一页导致滚动位置丢失
+    const refreshSize = current
+      ? Math.max(PAGE_SIZE, Math.min(current.posts.length, 50))
+      : PAGE_SIZE;
     api.posts
       .list({
         sort,
         category: category || undefined,
         q: q || undefined,
         page: 1,
-        page_size: PAGE_SIZE,
+        page_size: refreshSize,
       })
       .then((res) => {
         if (cancelled) return;
+        stateKeyRef.current = cacheKey;
         setPosts(res.items);
         setTotal(res.total);
-        setPage(1);
+        setPage(Math.max(1, Math.ceil(res.items.length / PAGE_SIZE)));
         setHasMore(res.has_more);
       })
       .catch((err) => {
         if (cancelled) return;
         setError(getErrorMessage(err, '瓜田暂时没能加载出来'));
-        setPosts([]);
+        if (!current) setPosts([]);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -135,11 +176,35 @@ export function HomePage() {
     return () => {
       cancelled = true;
     };
-  }, [sort, category, q, user?.id, reloadKey]);
+  }, [sort, category, q, user?.id, reloadKey, cacheKey]);
 
-  const loadMore = async () => {
-    if (loadingMore || !hasMore) return;
+  // 状态稳定后同步写回缓存；新分区尚未加载完成时不覆盖旧缓存
+  useEffect(() => {
+    if (loading || stateKeyRef.current !== cacheKey) return;
+    if (posts.length === 0 && hotPosts.length === 0 && !meta) return;
+    setFeedCache(cacheKey, {
+      posts,
+      total,
+      page,
+      hasMore,
+      hotPosts,
+      meta,
+      suggestions,
+      savedAt: Date.now(),
+    });
+  }, [posts, total, page, hasMore, hotPosts, meta, suggestions, cacheKey, loading]);
+
+  // posts 列表变化（首屏 / 加载更多 / 删除）时同步有序 id 列表，供详情页切换
+  useEffect(() => {
+    setFeedNavList(posts.map((item) => item.id));
+  }, [posts]);
+
+  const loadMore = useCallback(async () => {
+    if (loadingMoreRef.current || !hasMore) return;
+    const requestKey = cacheKey;
+    loadingMoreRef.current = true;
     setLoadingMore(true);
+    setLoadMoreError('');
     try {
       const res = await api.posts.list({
         sort,
@@ -148,6 +213,7 @@ export function HomePage() {
         page: page + 1,
         page_size: PAGE_SIZE,
       });
+      if (activeKeyRef.current !== requestKey) return;
       setPosts((prev) => {
         const seen = new Set(prev.map((item) => item.id));
         return [...prev, ...res.items.filter((item) => !seen.has(item.id))];
@@ -156,11 +222,33 @@ export function HomePage() {
       setHasMore(res.has_more);
       setTotal(res.total);
     } catch (err) {
-      toast(getErrorMessage(err), 'error');
+      if (activeKeyRef.current !== requestKey) return;
+      const message = getErrorMessage(err, '后面还有瓜，稍后再试试');
+      setLoadMoreError(message);
+      toast(message, 'error');
     } finally {
+      loadingMoreRef.current = false;
       setLoadingMore(false);
     }
-  };
+  }, [cacheKey, hasMore, page, sort, category, q, toast]);
+
+  // 触底自动加载：观察列表底部哨兵，提前 420px 开始加载下一页
+  useEffect(() => {
+    if (!hasMore || loading || loadingMore || loadMoreError || error) return;
+    if (sort === 'following' && !user) return;
+    const node = sentinelRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadMore();
+        }
+      },
+      { rootMargin: '0px 0px 420px 0px', threshold: 0 },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [hasMore, loading, loadingMore, loadMoreError, error, sort, user, loadMore]);
 
   const handlePostChange = useCallback((id: number, patch: Partial<Post>) => {
     setPosts((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
@@ -482,16 +570,34 @@ export function HomePage() {
               ))}
             </div>
             {hasMore ? (
-              <div className="load-more-wrap">
-                <button
-                  type="button"
-                  className="btn btn-soft btn-load-more"
-                  onClick={loadMore}
-                  disabled={loadingMore}
-                >
-                  <RefreshCw size={16} className={loadingMore ? 'spin' : undefined} />
-                  {loadingMore ? '正在摘瓜…' : '再吃几口'}
-                </button>
+              <div className="load-more-wrap" ref={sentinelRef} aria-live="polite">
+                {loadMoreError ? (
+                  <div className="feed-more-status feed-more-error" role="status">
+                    <span>后面还有瓜，加载失败了</span>
+                    <button
+                      type="button"
+                      className="feed-more-link"
+                      onClick={() => {
+                        setLoadMoreError('');
+                        void loadMore();
+                      }}
+                    >
+                      重试
+                    </button>
+                  </div>
+                ) : loadingMore ? (
+                  <div className="feed-more-status" role="status">
+                    <RefreshCw size={15} className="spin" />
+                    <span>正在摘瓜…</span>
+                  </div>
+                ) : (
+                  <div className="feed-more-status feed-more-auto">
+                    <span className="feed-more-hint">继续下滑，自动加载更多</span>
+                    <button type="button" className="feed-more-link" onClick={() => void loadMore()}>
+                      手动加载
+                    </button>
+                  </div>
+                )}
               </div>
             ) : posts.length > 4 ? (
               <div className="feed-end">

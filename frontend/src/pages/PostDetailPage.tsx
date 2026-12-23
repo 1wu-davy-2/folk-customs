@@ -5,6 +5,8 @@ import {
   BookOpen,
   Bookmark,
   Bot,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Eye,
   Heart,
@@ -17,6 +19,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { ApiError, api } from '../api';
+import { getFeedNavList, setFeedNavList } from '../navigationState';
 import { Avatar } from '../components/Brand';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { RichContent } from '../components/RichContent';
@@ -61,6 +64,28 @@ export function PostDetailPage() {
   const [confirmDeletePost, setConfirmDeletePost] = useState(false);
   const [commentToDelete, setCommentToDelete] = useState<CommentItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  const [navIds, setNavIds] = useState<number[]>(() => getFeedNavList());
+
+  // 兜底：缓存列表缺失或不包含当前帖子（直接打开详情 / 从热榜推荐进入）时，拉一次最新列表
+  useEffect(() => {
+    if (!Number.isFinite(postId)) return;
+    const cachedList = getFeedNavList();
+    if (cachedList.length > 0 && cachedList.includes(postId)) return;
+    let cancelled = false;
+    api.posts
+      .list({ sort: 'latest', page: 1, page_size: 50 })
+      .then((res) => {
+        if (cancelled) return;
+        const ids = res.items.map((item) => item.id);
+        setFeedNavList(ids);
+        setNavIds(ids);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [postId]);
 
   useEffect(() => {
     if (authLoading) return;
@@ -429,6 +454,18 @@ export function PostDetailPage() {
   const authorIsBot = isBotAuthor(post.author);
   const interactionsDisabled = post.is_deleted || isTakedown;
 
+  const navIndex = navIds.indexOf(postId);
+  const prevId = navIndex > 0 ? navIds[navIndex - 1] : null;
+  const nextId =
+    navIndex >= 0 && navIndex < navIds.length - 1 ? navIds[navIndex + 1] : null;
+
+  const goPrev = () => {
+    if (prevId != null) navigate(`/post/${prevId}`);
+  };
+  const goNext = () => {
+    if (nextId != null) navigate(`/post/${nextId}`);
+  };
+
   return (
     <div className="detail-page">
       <div className="detail-grid">
@@ -612,6 +649,30 @@ export function PostDetailPage() {
                 </button>
               )}
             </div>
+
+            {navIds.length > 1 && navIndex >= 0 && (
+              <nav className="detail-nav" aria-label="切换瓜">
+                <button
+                  type="button"
+                  className="detail-nav-btn"
+                  disabled={prevId == null}
+                  onClick={goPrev}
+                >
+                  <ChevronLeft size={16} /> 上一个
+                </button>
+                <span className="detail-nav-pos">
+                  {navIndex + 1} / {navIds.length}
+                </span>
+                <button
+                  type="button"
+                  className="detail-nav-btn detail-nav-btn--next"
+                  disabled={nextId == null}
+                  onClick={goNext}
+                >
+                  下一个 <ChevronRight size={16} />
+                </button>
+              </nav>
+            )}
           </article>
 
           <section className="comments-section" id="comments">

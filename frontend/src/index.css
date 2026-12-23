@@ -1529,6 +1529,53 @@ a.category-pill:hover {
   padding: 10px 26px;
 }
 
+.feed-more-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--faint);
+  font-size: 12.5px;
+  letter-spacing: 0.02em;
+}
+
+.feed-more-status .spin {
+  flex-shrink: 0;
+}
+
+.feed-more-auto {
+  flex-direction: column;
+  gap: 2px;
+}
+
+.feed-more-hint {
+  color: var(--faint);
+  font-size: 12px;
+}
+
+.feed-more-link {
+  border: 0;
+  background: none;
+  padding: 4px 6px;
+  margin: 0;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  opacity: 0.75;
+}
+
+.feed-more-link:hover {
+  color: var(--ink);
+  opacity: 1;
+}
+
+.feed-more-error {
+  color: var(--muted);
+}
+
 .spin {
   animation: spin 1s linear infinite;
 }

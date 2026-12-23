@@ -9,9 +9,11 @@ interface MediaGridProps {
   media: MediaItem[];
   postId?: number;
   variant?: 'card' | 'detail' | 'preview';
+  /** detail 下由外部统一持有图集时，点击图片走该回调；不传则保持内部 lightbox。 */
+  onOpenImage?: (item: MediaItem) => void;
 }
 
-export function MediaGrid({ media, postId, variant = 'card' }: MediaGridProps) {
+export function MediaGrid({ media, postId, variant = 'card', onOpenImage }: MediaGridProps) {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const images = media.filter((item) => item.media_type === 'image' && item.url);
   const videos = media.filter((item) => item.media_type === 'video' && item.url);
@@ -47,7 +49,10 @@ export function MediaGrid({ media, postId, variant = 'card' }: MediaGridProps) {
                     type="button"
                     className="media-link media-link-button"
                     aria-label="查看大图"
-                    onClick={() => setLightboxIndex(index)}
+                    onClick={() => {
+                      if (onOpenImage) onOpenImage(item);
+                      else setLightboxIndex(index);
+                    }}
                   >
                     {image}
                   </button>
@@ -79,7 +84,7 @@ export function MediaGrid({ media, postId, variant = 'card' }: MediaGridProps) {
         </div>
       ))}
 
-      {variant === 'detail' && lightboxIndex !== null && (
+      {variant === 'detail' && !onOpenImage && lightboxIndex !== null && (
         <ImageLightbox
           images={images}
           index={lightboxIndex}

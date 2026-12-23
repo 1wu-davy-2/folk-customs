@@ -18,12 +18,15 @@ interface RichContentProps {
 export function RichContent({ content, media, variant = 'detail' }: RichContentProps) {
   const { blocks, remaining } = parseRichContent(content, media);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
-  const inlineImages: MediaItem[] = [];
-  for (const block of blocks) {
-    if (block.kind === 'media' && block.item.media_type === 'image' && block.item.url) {
-      inlineImages.push(block.item);
-    }
-  }
+  // 正文中的内联图与末尾剩余图片合并为同一个图集，可连续滑动切换。
+  const allImages = media.filter((item) => item.media_type === 'image' && item.url);
+
+  const openImage = (item: MediaItem) => {
+    const imageIndex = allImages.findIndex(
+      (entry) => entry.object_key === item.object_key,
+    );
+    if (imageIndex >= 0) setLightboxIndex(imageIndex);
+  };
 
   if (variant === 'preview') {
     return (
@@ -79,12 +82,7 @@ export function RichContent({ content, media, variant = 'detail' }: RichContentP
                 type="button"
                 className="rich-media-button"
                 aria-label="查看大图"
-                onClick={() => {
-                  const imageIndex = inlineImages.findIndex(
-                    (item) => item.object_key === block.item.object_key,
-                  );
-                  if (imageIndex >= 0) setLightboxIndex(imageIndex);
-                }}
+                onClick={() => openImage(block.item)}
               >
                 <img
                   src={block.item.url}
@@ -107,10 +105,12 @@ export function RichContent({ content, media, variant = 'detail' }: RichContentP
           ),
         )}
       </div>
-      {remaining.length > 0 && <MediaGrid media={remaining} variant="detail" />}
+      {remaining.length > 0 && (
+        <MediaGrid media={remaining} variant="detail" onOpenImage={openImage} />
+      )}
       {lightboxIndex !== null && (
         <ImageLightbox
-          images={inlineImages}
+          images={allImages}
           index={lightboxIndex}
           onClose={() => setLightboxIndex(null)}
           onIndexChange={setLightboxIndex}
