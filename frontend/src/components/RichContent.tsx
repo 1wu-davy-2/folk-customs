@@ -1,6 +1,8 @@
+import { useState } from 'react';
 import type { MediaItem } from '../types';
 import { cx } from '../utils';
 import { parseRichContent } from '../richContent';
+import { ImageLightbox } from './ImageLightbox';
 import { MediaGrid } from './MediaGrid';
 
 interface RichContentProps {
@@ -15,6 +17,13 @@ interface RichContentProps {
  */
 export function RichContent({ content, media, variant = 'detail' }: RichContentProps) {
   const { blocks, remaining } = parseRichContent(content, media);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const inlineImages: MediaItem[] = [];
+  for (const block of blocks) {
+    if (block.kind === 'media' && block.item.media_type === 'image' && block.item.url) {
+      inlineImages.push(block.item);
+    }
+  }
 
   if (variant === 'preview') {
     return (
@@ -66,14 +75,24 @@ export function RichContent({ content, media, variant = 'detail' }: RichContentP
             </div>
           ) : block.item.media_type === 'image' ? (
             <figure className="rich-media-block rich-media-image" key={block.key}>
-              <a href={block.item.url} target="_blank" rel="noreferrer" aria-label="查看大图">
+              <button
+                type="button"
+                className="rich-media-button"
+                aria-label="查看大图"
+                onClick={() => {
+                  const imageIndex = inlineImages.findIndex(
+                    (item) => item.object_key === block.item.object_key,
+                  );
+                  if (imageIndex >= 0) setLightboxIndex(imageIndex);
+                }}
+              >
                 <img
                   src={block.item.url}
                   alt={block.item.original_name || '配图'}
                   loading="lazy"
                   decoding="async"
                 />
-              </a>
+              </button>
             </figure>
           ) : (
             <figure className="rich-media-block rich-media-video" key={block.key}>
@@ -89,6 +108,14 @@ export function RichContent({ content, media, variant = 'detail' }: RichContentP
         )}
       </div>
       {remaining.length > 0 && <MediaGrid media={remaining} variant="detail" />}
+      {lightboxIndex !== null && (
+        <ImageLightbox
+          images={inlineImages}
+          index={lightboxIndex}
+          onClose={() => setLightboxIndex(null)}
+          onIndexChange={setLightboxIndex}
+        />
+      )}
     </>
   );
 }

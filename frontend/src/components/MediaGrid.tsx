@@ -1,7 +1,9 @@
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Play } from 'lucide-react';
 import type { MediaItem } from '../types';
 import { cx } from '../utils';
+import { ImageLightbox } from './ImageLightbox';
 
 interface MediaGridProps {
   media: MediaItem[];
@@ -10,6 +12,7 @@ interface MediaGridProps {
 }
 
 export function MediaGrid({ media, postId, variant = 'card' }: MediaGridProps) {
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const images = media.filter((item) => item.media_type === 'image' && item.url);
   const videos = media.filter((item) => item.media_type === 'video' && item.url);
   if (images.length === 0 && videos.length === 0) return null;
@@ -40,9 +43,14 @@ export function MediaGrid({ media, postId, variant = 'card' }: MediaGridProps) {
                 ) : variant === 'preview' ? (
                   <div className="media-link">{image}</div>
                 ) : (
-                  <a href={src} target="_blank" rel="noreferrer" className="media-link">
+                  <button
+                    type="button"
+                    className="media-link media-link-button"
+                    aria-label="查看大图"
+                    onClick={() => setLightboxIndex(index)}
+                  >
                     {image}
-                  </a>
+                  </button>
                 )}
                 {hiddenCount > 0 && index === visibleImages.length - 1 && (
                   <span className="media-more">+{hiddenCount}</span>
@@ -70,6 +78,15 @@ export function MediaGrid({ media, postId, variant = 'card' }: MediaGridProps) {
           )}
         </div>
       ))}
+
+      {variant === 'detail' && lightboxIndex !== null && (
+        <ImageLightbox
+          images={images}
+          index={lightboxIndex}
+          onClose={() => setLightboxIndex(null)}
+          onIndexChange={setLightboxIndex}
+        />
+      )}
     </div>
   );
 }
