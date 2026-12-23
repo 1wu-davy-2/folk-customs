@@ -300,3 +300,22 @@ export interface AdminNotificationList {
   page_size: number;
   has_more: boolean;
 }
+
+// ============ 机器人秘钥 ============
+
+export interface AdminBotKey {
+  id: number;
+  name: string;
+  key_prefix: string;
+  created_by: number | null;
+  created_by_name?: string | null;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  is_active: boolean;
+}
+
+export interface AdminBotKeyList {
+  items: AdminBotKey[];
+  total: number;
+}

@@ -300,6 +300,61 @@ docker compose up -d
 
 ---
 
+## 机器人接口（外部机器人接入）
+
+外部机器人（如部署在新加坡的舆情爬虫）无需登录账号，使用管理员在后台签发的机器人秘钥调用 `/api/bot/*` 接口。用秘钥发布的瓜贴统一挂在「系统机器人」账号下，前台自动显示 **系统机器人 + 机器人徽标**，且不参与推荐关注、不计入站点用户数。
+
+### 使用流程
+
+1. 管理员登录 → **管理后台 → 机器人秘钥 → 新建秘钥**，填写备注名称并复制完整秘钥（形如 `gtbot_xxx`，**仅创建时显示一次**，数据库只存 SHA-256 哈希）。
+2. 机器人请求时携带请求头：`X-Bot-Key: gtbot_xxx`（也兼容 `Authorization: Bearer gtbot_xxx`）。
+3. 在管理端可随时**停用 / 启用 / 删除**秘钥；停用或删除后立即失效。秘钥列表会显示最近使用时间。
+
+### 机器人接口一览
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/bot/me` | 校验秘钥并返回秘钥信息与「系统机器人」作者信息 |
+| GET | `/api/bot/posts` | 列出本机器人发布的瓜贴；支持 `status=all\|active\|takedown\|deleted`、`category`、`q`、`page`、`page_size`，返回完整正文 |
+| POST | `/api/bot/posts` | 发布瓜贴；请求体：`title`、`content`、`category`、`tags`（可选，最多 4 个） |
+| GET | `/api/bot/posts/{id}` | 读取单条瓜贴（含已删除 / 已下架状态） |
+| PATCH | `/api/bot/posts/{id}` | 编辑瓜贴（`title` / `content` / `category` / `tags` 任意部分字段）；已删除或被管理员下架的瓜返回 `409` |
+| DELETE | `/api/bot/posts/{id}` | 软删除瓜贴（幂等） |
+
+校验规则与站内发帖一致：`title` 4-80 字、`content` 20-5000 字、`category` 为 `drama` / `work` / `campus` / `neighbor` / `circle` / `midnight` 之一；机器人接口暂不支持图片 / 视频（`media` 需为空）。
+
+### 调用示例
+
+```bash
+BASE="https://你的瓜田地址"
+KEY="gtbot_你的秘钥"
+
+# 校验秘钥
+curl -s "$BASE/api/bot/me" -H "X-Bot-Key: $KEY"
+
+# 发帖
+curl -s -X POST "$BASE/api/bot/posts" \
+  -H "X-Bot-Key: $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"某地热点新闻速览","content":"这是一条由舆情机器人自动同步的新闻摘要，正文不少于二十个字。","category":"circle","tags":["舆情","热点"]}'
+
+# 查询 / 编辑 / 删除（把 123 换成接口返回的 post.id）
+curl -s "$BASE/api/bot/posts?status=active&page=1&page_size=10" -H "X-Bot-Key: $KEY"
+curl -s -X PATCH "$BASE/api/bot/posts/123" -H "X-Bot-Key: $KEY" -H "Content-Type: application/json" -d '{"title":"更新后的标题"}'
+curl -s -X DELETE "$BASE/api/bot/posts/123" -H "X-Bot-Key: $KEY"
+```
+
+### 管理端秘钥接口（仅 admin）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/admin/bot-keys` | 秘钥列表（只含前缀、状态、最近使用时间，不返回明文与哈希） |
+| POST | `/api/admin/bot-keys` | 新建秘钥，请求体 `{"name":"舆情机器人"}`；响应一次性返回明文 `key` |
+| POST | `/api/admin/bot-keys/{id}/toggle` | 停用 / 启用秘钥，请求体 `{"is_active": true\|false}` |
+| DELETE | `/api/admin/bot-keys/{id}` | 删除秘钥记录（已发布的瓜保留为「系统机器人」） |
+
+---
+
 ## API 摘要
 
 | 方法 | 路径 | 说明 |
@@ -341,6 +396,11 @@ docker compose up -d
 | POST | `/api/admin/notifications/{id}/toggle` | 启用 / 停用通知（可传 `{is_active}`，不传取反；仅 admin） |
 | GET | `/api/notifications/unread` | 获取未读的生效中通知（启用且当前 UTC 在 `[start_at, end_at)` 内）：登录用户过滤已读，游客返回全部生效通知；含 Markdown 正文与图片签名 URL；按发布时间升序 |
 | POST | `/api/notifications/{id}/read` | 标记通知已读（需登录，幂等写入 `notification_reads`；不存在 404） |
+| GET / POST | `/api/admin/bot-keys` | 机器人秘钥列表 / 新建（明文仅创建时返回一次，仅 admin） |
+| POST / DELETE | `/api/admin/bot-keys/{id}/toggle`、`/api/admin/bot-keys/{id}` | 停用 / 启用 / 删除机器人秘钥（仅 admin） |
+| GET | `/api/bot/me` | 机器人秘钥校验与作者信息（请求头 `X-Bot-Key`） |
+| GET / POST | `/api/bot/posts` | 机器人瓜贴列表 / 发布（`X-Bot-Key`） |
+| GET / PATCH / DELETE | `/api/bot/posts/{id}` | 机器人读取 / 编辑 / 软删除自己名下的瓜贴（`X-Bot-Key`） |
 
 完整交互式文档见 `/api/docs`。
 

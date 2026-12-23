@@ -575,3 +575,15 @@ class NotificationUpdateIn(BaseModel):
         if self.start_at is not None and self.end_at is not None and self.end_at <= self.start_at:
             raise ValueError("结束时间必须晚于开启时间")
         return self
+
+
+class BotKeyCreateIn(BaseModel):
+    name: str
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not (1 <= len(value) <= 30):
+            raise ValueError("秘钥备注名称需为 1-30 个字符")
+        return value

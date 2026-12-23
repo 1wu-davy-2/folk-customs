@@ -11,8 +11,23 @@ from ..config import settings
 from ..constants import NOTIFICATION_IMAGE_KEY_RE
 from ..database import get_db
 from ..deps import get_current_admin
-from ..models import Comment, Notification, NotificationRead, Post, PostBookmark, PostLike, User, utcnow
-from ..schemas import NotificationCreateIn, NotificationImageIn, NotificationUpdateIn
+from ..models import (
+    BotApiKey,
+    Comment,
+    Notification,
+    NotificationRead,
+    Post,
+    PostBookmark,
+    PostLike,
+    User,
+    utcnow,
+)
+from ..schemas import (
+    BotKeyCreateIn,
+    NotificationCreateIn,
+    NotificationImageIn,
+    NotificationUpdateIn,
+)
 from ..serializers import (
     _notification_image_key,
     serialize_admin_comment,
@@ -21,6 +36,7 @@ from ..serializers import (
     serialize_post,
 )
 from ..services import collect_comment_subtree, get_post_or_none, recompute_comment_count
+from ..system_bot import generate_bot_key, serialize_bot_key
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -77,7 +93,12 @@ def _admin_post_dict(post: Post) -> dict:
 
 @router.get("/stats")
 def admin_stats(db: Session = Depends(get_db), _: User = Depends(get_current_admin)):
-    users_total = int(db.scalar(select(func.count()).select_from(User)) or 0)
+    users_total = int(
+        db.scalar(
+            select(func.count()).select_from(User).where(User.role != "bot")
+        )
+        or 0
+    )
     admins = int(
         db.scalar(select(func.count()).select_from(User).where(User.role == "admin")) or 0
     )
@@ -85,7 +106,7 @@ def admin_stats(db: Session = Depends(get_db), _: User = Depends(get_current_adm
         db.scalar(
             select(func.count())
             .select_from(User)
-            .where(User.is_active.is_(True), User.role != "admin")
+            .where(User.is_active.is_(True), User.role.notin_(["admin", "bot"]))
         )
         or 0
     )
@@ -143,7 +164,7 @@ def admin_list_users(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_admin),
 ):
-    stmt = select(User).order_by(User.id.desc())
+    stmt = select(User).where(User.role != "bot").order_by(User.id.desc())
     if q and q.strip():
         like = f"%{q.strip().lower()}%"
         stmt = stmt.where(
@@ -190,6 +211,8 @@ def admin_update_user(
     target = db.get(User, user_id)
     if target is None:
         raise HTTPException(status_code=404, detail="用户不存在")
+    if target.role == "bot":
+        raise HTTPException(status_code=400, detail="系统机器人账号由系统维护，不能手动修改")
 
     if target.id == current.id and (payload.is_active is False or payload.role == "user"):
         raise HTTPException(status_code=400, detail="不能修改自己的管理员状态")
@@ -694,3 +717,108 @@ def admin_toggle_notification(
     db.commit()
     db.refresh(notification)
     return {"notification": _serialize_admin_notification(db, notification)}
+
+
+# --------------------------------------------------------------------------- #
+# 机器人秘钥（供外部机器人调用 /api/bot/* 接口）
+# --------------------------------------------------------------------------- #
+
+
+class BotKeyToggleIn(BaseModel):
+    is_active: bool | None = None
+
+
+def _admin_bot_key_dict(db: Session, key: BotApiKey) -> dict:
+    creator_name: str | None = None
+    if key.created_by is not None:
+        creator_name = db.scalar(select(User.username).where(User.id == key.created_by))
+    return serialize_bot_key(key, creator_name)
+
+
+@router.get("/bot-keys")
+def admin_list_bot_keys(
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_admin),
+):
+    keys = list(
+        db.scalars(
+            select(BotApiKey).order_by(BotApiKey.created_at.desc(), BotApiKey.id.desc())
+        ).all()
+    )
+    creator_ids = {key.created_by for key in keys if key.created_by is not None}
+    creator_names: dict[int, str] = {}
+    if creator_ids:
+        creator_names = dict(
+            db.execute(select(User.id, User.username).where(User.id.in_(creator_ids))).all()
+        )
+    items = [serialize_bot_key(key, creator_names.get(key.created_by)) for key in keys]
+    return {"items": items, "total": len(items)}
+
+
+@router.post("/bot-keys", status_code=status.HTTP_201_CREATED)
+def admin_create_bot_key(
+    payload: BotKeyCreateIn,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_admin),
+):
+    active_count = int(
+        db.scalar(
+            select(func.count())
+            .select_from(BotApiKey)
+            .where(BotApiKey.revoked_at.is_(None))
+        )
+        or 0
+    )
+    if active_count >= 20:
+        raise HTTPException(status_code=400, detail="最多同时保留 20 个启用中的机器人秘钥")
+
+    raw_key, key_prefix, key_hash = generate_bot_key()
+    key = BotApiKey(
+        name=payload.name,
+        key_prefix=key_prefix,
+        key_hash=key_hash,
+        created_by=current.id,
+    )
+    db.add(key)
+    db.commit()
+    db.refresh(key)
+    return {
+        "key": raw_key,
+        "bot_key": serialize_bot_key(key, current.username),
+    }
+
+
+@router.post("/bot-keys/{key_id}/toggle")
+def admin_toggle_bot_key(
+    key_id: int,
+    payload: BotKeyToggleIn | None = Body(None),
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_admin),
+):
+    key = db.get(BotApiKey, key_id)
+    if key is None:
+        raise HTTPException(status_code=404, detail="机器人秘钥不存在")
+    if payload is not None and payload.is_active is not None:
+        if payload.is_active and key.revoked_at is not None:
+            key.revoked_at = None
+        elif not payload.is_active and key.revoked_at is None:
+            key.revoked_at = utcnow()
+    else:
+        key.revoked_at = utcnow() if key.revoked_at is None else None
+    db.commit()
+    db.refresh(key)
+    return {"bot_key": _admin_bot_key_dict(db, key)}
+
+
+@router.delete("/bot-keys/{key_id}")
+def admin_delete_bot_key(
+    key_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(get_current_admin),
+):
+    key = db.get(BotApiKey, key_id)
+    if key is None:
+        raise HTTPException(status_code=404, detail="机器人秘钥不存在")
+    db.delete(key)
+    db.commit()
+    return {"ok": True}

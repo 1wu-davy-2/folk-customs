@@ -25,7 +25,7 @@ def user_private(user: User) -> dict[str, Any]:
         "is_active": user.is_active,
         "avatar_color": user.avatar_color,
         "bio": user.bio,
-        "is_bot": False,
+        "is_bot": user.role == "bot",
         "created_at": iso(user.created_at),
     }
 
@@ -36,7 +36,7 @@ def user_public(user: User) -> dict[str, Any]:
         "username": user.username,
         "avatar_color": user.avatar_color,
         "bio": user.bio,
-        "is_bot": False,
+        "is_bot": user.role == "bot",
         "created_at": iso(user.created_at),
     }
 

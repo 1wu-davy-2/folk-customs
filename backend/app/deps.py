@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .database import get_db
-from .models import User
+from .models import BotApiKey, User
 from .security import decode_access_token
+from .system_bot import find_bot_key_by_raw, touch_bot_key
 
 
 def _token_from_request(request: Request) -> str | None:
@@ -56,3 +57,42 @@ def get_current_admin(user: User = Depends(get_current_user)) -> User:
             detail="需要管理员权限",
         )
     return user
+
+
+def _bot_key_from_request(x_bot_key: str | None, authorization: str | None) -> str:
+    raw = (x_bot_key or "").strip()
+    if raw:
+        return raw
+    auth = (authorization or "").strip()
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        # 只接受 gtbot_ 前缀的机器人秘钥，避免和用户登录 JWT 混淆
+        if token.startswith("gtbot_"):
+            return token
+    return ""
+
+
+def get_current_bot_key(
+    x_bot_key: str | None = Header(None, alias="X-Bot-Key"),
+    authorization: str | None = Header(None),
+    db: Session = Depends(get_db),
+) -> BotApiKey:
+    raw = _bot_key_from_request(x_bot_key, authorization)
+    if not raw:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="缺少机器人秘钥，请在请求头携带 X-Bot-Key",
+        )
+    key = find_bot_key_by_raw(db, raw)
+    if key is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="机器人秘钥无效",
+        )
+    if key.revoked_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="机器人秘钥已停用",
+        )
+    touch_bot_key(db, key)
+    return key

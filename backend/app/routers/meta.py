@@ -39,7 +39,12 @@ def meta(db: Session = Depends(get_db)):
         {"name": name, "count": count} for name, count in tags_counter.most_common(10)
     ]
     stats = {
-        "users": int(db.scalar(select(func.count()).select_from(User)) or 0),
+        "users": int(
+            db.scalar(
+                select(func.count()).select_from(User).where(User.role != "bot")
+            )
+            or 0
+        ),
         "posts": len(active_posts),
         "comments": int(
             db.scalar(

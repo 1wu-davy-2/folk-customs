@@ -8,10 +8,12 @@ import {
   Bot,
   Code,
   Code2,
+  Copy,
   FileText,
   Heading2,
   Image as ImageIcon,
   Italic,
+  KeyRound,
   LayoutDashboard,
   Link as LinkIcon,
   List,
@@ -41,6 +43,8 @@ import { PageLoader } from '../components/Skeleton';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import type {
+  AdminBotKey,
+  AdminBotKeyList,
   AdminComment,
   AdminList,
   AdminNotification,
@@ -53,7 +57,7 @@ import type {
 } from '../types';
 import { cx, excerptOf, formatCount, formatDate, formatRelativeTime, getErrorMessage } from '../utils';
 
-type AdminTab = 'overview' | 'users' | 'posts' | 'comments' | 'notifications';
+type AdminTab = 'overview' | 'users' | 'posts' | 'comments' | 'notifications' | 'bot-keys';
 type PostStatusFilter = 'all' | 'active' | 'takedown' | 'deleted';
 type CommentStatusFilter = 'all' | 'active' | 'deleted';
 type NotifStatusFilter = 'all' | 'active' | 'inactive';
@@ -65,7 +69,8 @@ type ConfirmState =
       post: AdminPost;
     }
   | { kind: 'comment-soft' | 'comment-restore' | 'comment-hard'; comment: AdminComment }
-  | { kind: 'notification-delete'; notification: AdminNotification };
+  | { kind: 'notification-delete'; notification: AdminNotification }
+  | { kind: 'bot-key-delete'; botKey: AdminBotKey };
 
 interface NotifFormState {
   title: string;
@@ -93,6 +98,30 @@ const POST_PAGE_SIZE = 10;
 const USER_PAGE_SIZE = 20;
 const COMMENT_PAGE_SIZE = 20;
 const NOTIF_PAGE_SIZE = 10;
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 非 HTTPS 或权限受限时退回 execCommand
+  }
+  try {
+    const el = document.createElement('textarea');
+    el.value = text;
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 const MAX_NOTIF_IMAGES = 9;
 const NOTIF_IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif';
 const NOTIF_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
@@ -194,6 +223,14 @@ export function AdminPage() {
   const [notifPreviewTab, setNotifPreviewTab] = useState<'edit' | 'preview'>('edit');
   const contentTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const notifFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [botKeys, setBotKeys] = useState<AdminBotKeyList | null>(null);
+  const [botKeysLoading, setBotKeysLoading] = useState(false);
+  const [botKeyModalOpen, setBotKeyModalOpen] = useState(false);
+  const [botKeyName, setBotKeyName] = useState('舆情机器人');
+  const [botKeySaving, setBotKeySaving] = useState(false);
+  const [botKeyError, setBotKeyError] = useState('');
+  const [createdBotKey, setCreatedBotKey] = useState<{ key: string; name: string } | null>(null);
 
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -378,6 +415,70 @@ export function AdminPage() {
       toast(getErrorMessage(err), 'error');
     }
   }, [notifQuery, notifStatus, notifPage, toast]);
+
+  const loadBotKeys = useCallback(async () => {
+    setBotKeysLoading(true);
+    try {
+      const res = await api.admin.botKeys();
+      setBotKeys(res);
+    } catch (err) {
+      toast(getErrorMessage(err), 'error');
+    } finally {
+      setBotKeysLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    if (tab === 'bot-keys') void loadBotKeys();
+  }, [tab, loadBotKeys]);
+
+  const openBotKeyModal = () => {
+    setBotKeyName('舆情机器人');
+    setBotKeyError('');
+    setBotKeyModalOpen(true);
+  };
+
+  const closeBotKeyModal = () => {
+    if (botKeySaving) return;
+    setBotKeyModalOpen(false);
+  };
+
+  const submitBotKey = async () => {
+    const name = botKeyName.trim();
+    if (!name) {
+      setBotKeyError('请输入秘钥备注名称');
+      return;
+    }
+    setBotKeySaving(true);
+    setBotKeyError('');
+    try {
+      const res = await api.admin.createBotKey(name);
+      setBotKeyModalOpen(false);
+      setCreatedBotKey({ key: res.key, name: res.bot_key.name });
+      toast('机器人秘钥已生成');
+      await loadBotKeys();
+    } catch (err) {
+      setBotKeyError(getErrorMessage(err));
+    } finally {
+      setBotKeySaving(false);
+    }
+  };
+
+  const copyCreatedBotKey = async () => {
+    if (!createdBotKey) return;
+    const ok = await copyToClipboard(createdBotKey.key);
+    toast(ok ? '已复制到剪贴板' : '复制失败，请手动选中复制', ok ? 'info' : 'error');
+  };
+
+  const handleToggleBotKey = async (key: AdminBotKey) => {
+    try {
+      await api.admin.toggleBotKey(key.id, !key.is_active);
+      toast(key.is_active ? '机器人秘钥已停用' : '机器人秘钥已启用');
+      await loadBotKeys();
+    } catch (err) {
+      toast(getErrorMessage(err), 'error');
+    }
+  };
 
   const handleLogout = async () => {
     try {
@@ -710,6 +811,16 @@ export function AdminPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [notifModal, notifSaving]);
 
+  // 机器人秘钥新建弹窗：Esc 关闭
+  useEffect(() => {
+    if (!botKeyModalOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !botKeySaving) setBotKeyModalOpen(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [botKeyModalOpen, botKeySaving]);
+
   const handleConfirm = async () => {
     if (!confirm) return;
     setConfirmBusy(true);
@@ -775,6 +886,11 @@ export function AdminPage() {
           await api.admin.deleteNotification(confirm.notification.id);
           toast('通知已删除');
           await refreshNotifications();
+          break;
+        case 'bot-key-delete':
+          await api.admin.deleteBotKey(confirm.botKey.id);
+          toast('机器人秘钥已删除');
+          await loadBotKeys();
           break;
       }
       setConfirm(null);
@@ -852,6 +968,12 @@ export function AdminPage() {
           description: `「${confirm.notification.title}」将被物理删除，同时清除所有用户的已读记录，无法恢复。`,
           confirmText: '彻底删除',
         };
+      case 'bot-key-delete':
+        return {
+          title: '删除这个机器人秘钥？',
+          description: `删除后「${confirm.botKey.name}」将立即无法调用瓜田接口；它此前发布的瓜会保留为「系统机器人」。`,
+          confirmText: '确认删除',
+        };
     }
   }, [confirm]);
 
@@ -861,6 +983,7 @@ export function AdminPage() {
     { key: 'posts', label: '帖子管理', icon: FileText },
     { key: 'comments', label: '评论管理', icon: MessageSquare },
     { key: 'notifications', label: '通知管理', icon: Bell },
+    { key: 'bot-keys', label: '机器人秘钥', icon: KeyRound },
   ];
 
   const renderPager = (
@@ -1496,6 +1619,117 @@ export function AdminPage() {
               {renderPager(notifications, notifPage, setNotifPage, notificationsLoading)}
             </section>
           )}
+
+          {tab === 'bot-keys' && (
+            <section className="admin-panel bot-keys-panel">
+              <div className="admin-panel-head">
+                <div>
+                  <h1 className="admin-title">机器人秘钥</h1>
+                  <p className="admin-panel-desc">
+                    供舆情机器人等外部程序调用瓜田接口。用秘钥发布的瓜，在页面上一律显示为「系统机器人」并带机器人标识。
+                  </p>
+                </div>
+                <div className="admin-toolbar">
+                  <button type="button" className="btn btn-primary btn-small" onClick={openBotKeyModal}>
+                    <Plus size={15} />
+                    新建秘钥
+                  </button>
+                </div>
+              </div>
+
+              <div className="bot-key-guide">
+                <div className="bot-key-guide-row">
+                  <span className="bot-key-guide-label">接口前缀</span>
+                  <code>/api/bot/posts</code>
+                  <span className="bot-key-guide-dot">·</span>
+                  <span className="bot-key-guide-label">鉴权请求头</span>
+                  <code>X-Bot-Key: gtbot_...</code>
+                </div>
+                <p>支持查询、发布、读取、编辑、删除瓜贴；完整秘钥只在创建时显示一次，请妥善保存。</p>
+              </div>
+
+              <div className="admin-table-wrap">
+                <table className="admin-table">
+                  <thead>
+                    <tr>
+                      <th>备注名称</th>
+                      <th>秘钥前缀</th>
+                      <th>状态</th>
+                      <th>最近使用</th>
+                      <th>创建时间</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {botKeysLoading ? (
+                      <tr>
+                        <td colSpan={6} className="admin-table-empty">加载中…</td>
+                      </tr>
+                    ) : !botKeys || botKeys.items.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="admin-table-empty">
+                          还没有机器人秘钥，点击右上角「新建秘钥」生成一个。
+                        </td>
+                      </tr>
+                    ) : (
+                      botKeys.items.map((k) => (
+                        <tr key={k.id}>
+                          <td>
+                            <span className="admin-cell-user">
+                              <AvatarName username={k.name} color="#2F64A8" />
+                              <span className="admin-cell-username">{k.name}</span>
+                            </span>
+                          </td>
+                          <td>
+                            <code className="bot-key-prefix">{k.key_prefix}…</code>
+                          </td>
+                          <td>
+                            {k.is_active ? (
+                              <span className="badge-active">启用中</span>
+                            ) : (
+                              <span className="badge-inactive">已停用</span>
+                            )}
+                          </td>
+                          <td className="admin-cell-muted">
+                            {k.last_used_at ? formatRelativeTime(k.last_used_at) : '从未使用'}
+                          </td>
+                          <td className="admin-cell-muted">
+                            {formatDate(k.created_at)}
+                            {k.created_by_name ? (
+                              <span className="bot-key-creator"> · {k.created_by_name}</span>
+                            ) : null}
+                          </td>
+                          <td>
+                            <div className="admin-row-actions">
+                              <button
+                                type="button"
+                                className={cx(
+                                  'admin-action',
+                                  k.is_active ? 'admin-action-danger' : 'admin-action-safe',
+                                )}
+                                onClick={() => void handleToggleBotKey(k)}
+                              >
+                                {k.is_active ? <PowerOff size={15} /> : <Power size={15} />}
+                                {k.is_active ? '停用' : '启用'}
+                              </button>
+                              <button
+                                type="button"
+                                className="admin-action admin-action-danger"
+                                onClick={() => setConfirm({ kind: 'bot-key-delete', botKey: k })}
+                              >
+                                <Trash2 size={15} />
+                                删除
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
         </main>
       </div>
 
@@ -1778,6 +2012,115 @@ export function AdminPage() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {botKeyModalOpen && (
+        <div
+          className="modal-overlay"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !botKeySaving) closeBotKeyModal();
+          }}
+        >
+          <div
+            className="edit-dialog edit-dialog--bot-key"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="bot-key-modal-title"
+          >
+            <div className="edit-dialog-head">
+              <h3 id="bot-key-modal-title">新建机器人秘钥</h3>
+              <p>创建后完整秘钥只展示一次，请立即复制并保存到机器人配置中。</p>
+            </div>
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submitBotKey();
+              }}
+            >
+              <div className="field">
+                <label htmlFor="bot-key-name">备注名称</label>
+                <input
+                  id="bot-key-name"
+                  className="text-input"
+                  value={botKeyName}
+                  onChange={(event) => setBotKeyName(event.target.value)}
+                  maxLength={30}
+                  placeholder="例如：舆情机器人"
+                  autoFocus
+                  required
+                />
+                <span className="field-hint">
+                  {botKeyName.trim().length} / 30 · 仅用于管理端识别，不影响前台展示
+                </span>
+              </div>
+              {botKeyError && (
+                <div className="form-error" role="alert">
+                  {botKeyError}
+                </div>
+              )}
+              <div className="edit-actions">
+                <button
+                  type="button"
+                  className="btn btn-soft"
+                  onClick={closeBotKeyModal}
+                  disabled={botKeySaving}
+                >
+                  取消
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={botKeySaving}>
+                  {botKeySaving ? '生成中…' : '生成秘钥'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {createdBotKey && (
+        <div className="modal-overlay" role="presentation">
+          <div
+            className="edit-dialog edit-dialog--bot-key"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="bot-key-created-title"
+          >
+            <div className="edit-dialog-head">
+              <h3 id="bot-key-created-title">机器人秘钥已生成</h3>
+              <p>完整秘钥只显示这一次，关闭后无法再次查看，请现在复制保存。</p>
+            </div>
+            <div className="bot-key-created">
+              <div className="bot-key-created-name">{createdBotKey.name}</div>
+              <div className="bot-key-value-row">
+                <code className="bot-key-value">{createdBotKey.key}</code>
+                <button
+                  type="button"
+                  className="btn btn-soft btn-small"
+                  onClick={() => void copyCreatedBotKey()}
+                >
+                  <Copy size={14} />
+                  复制秘钥
+                </button>
+              </div>
+              <div className="bot-key-curl">
+                <div className="bot-key-curl-label">调用示例</div>
+                <pre>{`curl -X POST https://你的瓜田域名/api/bot/posts \\
+  -H "X-Bot-Key: ${createdBotKey.key}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"title":"标题至少四个字","content":"正文至少二十个字的新闻摘要内容用于发布到瓜田","category":"circle"}'`}</pre>
+              </div>
+            </div>
+            <div className="edit-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => setCreatedBotKey(null)}
+              >
+                我已保存，关闭
+              </button>
+            </div>
           </div>
         </div>
       )}

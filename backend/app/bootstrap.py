@@ -8,6 +8,7 @@ from .database import Base, SessionLocal, engine
 from .models import Comment, Post, User
 from .security import hash_password
 from .seed import seed_if_empty
+from .system_bot import ensure_system_bot_user
 
 
 def _ensure_column(inspector, table: str, column: str, ddl: str) -> str | None:
@@ -216,6 +217,7 @@ def main() -> None:
     print("[bootstrap] schema ready")
     with SessionLocal() as db:
         ensure_admin(db)
+        ensure_system_bot_user(db)
         db.commit()
     if settings.seed_data:
         with SessionLocal() as db:

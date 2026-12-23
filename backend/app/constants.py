@@ -90,3 +90,10 @@ NOTIFICATION_IMAGE_KEY_RE = re.compile(
     r"^notifications/(\d+)/\d{4}/\d{2}/[0-9a-f]{32}\.(jpg|jpeg|png|webp|gif)$"
 )
 MAX_NOTIFICATION_IMAGES = 9
+
+# 外部机器人专用接口：使用秘钥发帖时统一挂在「系统机器人」名下
+SYSTEM_BOT_USERNAME = "系统机器人"
+SYSTEM_BOT_EMAIL = "system-bot@guatian.local"
+SYSTEM_BOT_BIO = "瓜田系统机器人，自动同步热点与舆情。"
+SYSTEM_BOT_AVATAR_COLOR = "#2F64A8"
+BOT_API_KEY_PREFIX = "gtbot_"

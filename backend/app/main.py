@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 
 from . import bots
 from .config import settings
-from .routers import admin, auth, comments, meta, notifications, posts, uploads, users
+from .routers import admin, auth, bot, comments, meta, notifications, posts, uploads, users
 
 
 @asynccontextmanager
@@ -79,6 +79,7 @@ app.include_router(comments.router, prefix="/api")
 app.include_router(meta.router, prefix="/api")
 app.include_router(admin.router, prefix="/api")
 app.include_router(notifications.router, prefix="/api")
+app.include_router(bot.router, prefix="/api")
 
 
 @app.get("/api")

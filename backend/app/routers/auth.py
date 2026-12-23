@@ -268,6 +268,8 @@ def login(payload: LoginIn, response: Response, db: Session = Depends(get_db)):
         raise HTTPException(status_code=403, detail="邮箱还没验证，请先完成邮箱验证")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="账号已被管理员停用")
+    if user.role == "bot":
+        raise HTTPException(status_code=403, detail="系统机器人账号不支持登录，请使用机器人秘钥")
     issue_session(db, user, response)
     return {"user": user_private(user)}
 

@@ -7289,3 +7289,145 @@ a.media-link:hover img {
     aspect-ratio: 1 / 1;
   }
 }
+
+/* ============ 管理端：机器人秘钥 ============ */
+.admin-panel-desc {
+  margin: 6px 0 0;
+  max-width: 640px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.bot-key-guide {
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.bot-key-guide-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+
+.bot-key-guide-label {
+  color: var(--muted);
+}
+
+.bot-key-guide code,
+.bot-key-prefix {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(31, 109, 82, 0.08);
+  color: var(--green);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+}
+
+.bot-key-guide-dot {
+  color: var(--faint);
+}
+
+.bot-key-guide p {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--faint);
+}
+
+.bot-key-creator {
+  font-size: 12px;
+  color: var(--faint);
+}
+
+.edit-dialog--bot-key {
+  width: min(520px, 100%);
+  padding: 26px 26px 22px;
+}
+
+.edit-dialog--bot-key form {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  margin-top: 16px;
+}
+
+.edit-dialog--bot-key .field-hint {
+  font-size: 12px;
+  text-align: right;
+  color: var(--faint);
+}
+
+.bot-key-created {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.bot-key-created-name {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.bot-key-value-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.bot-key-value {
+  flex: 1 1 260px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(31, 109, 82, 0.08);
+  color: var(--green);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+  word-break: break-all;
+  user-select: all;
+}
+
+.bot-key-curl {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.bot-key-curl-label {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.bot-key-curl pre {
+  margin: 0;
+  padding: 10px;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+  white-space: pre;
+}
+
+@media (max-width: 640px) {
+  .edit-dialog--bot-key {
+    width: 100%;
+    padding: 20px 16px 18px;
+  }
+
+  .bot-key-value-row {
+    flex-direction: column;
+  }
+}

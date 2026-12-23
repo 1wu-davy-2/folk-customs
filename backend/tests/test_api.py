@@ -2055,3 +2055,226 @@ def test_upload_presign_purpose_notification(client: TestClient, fake_oss: dict)
 
     config = client.get("/api/uploads/config").json()
     assert config["max_notification_images"] == 9
+
+# --------------------------------------------------------------------------- #
+# 机器人秘钥 + /api/bot/* 接口
+# --------------------------------------------------------------------------- #
+
+
+def test_bot_key_admin_lifecycle_and_auth(client: TestClient):
+    admin = login_admin(client)
+    baseline_stats = client.get("/api/admin/stats").json()
+    baseline_meta = client.get("/api/meta").json()["stats"]["users"]
+
+    created = client.post("/api/admin/bot-keys", json={"name": "舆情机器人"})
+    assert created.status_code == 201, created.text
+    body = created.json()
+    raw_key = body["key"]
+    assert raw_key.startswith("gtbot_")
+    meta_key = body["bot_key"]
+    assert meta_key["name"] == "舆情机器人"
+    assert meta_key["is_active"] is True
+    assert raw_key.startswith(meta_key["key_prefix"])
+    assert "key_hash" not in meta_key and "key" not in meta_key
+
+    listed = client.get("/api/admin/bot-keys").json()
+    assert listed["total"] == 1
+    assert listed["items"][0]["id"] == meta_key["id"]
+    assert "key" not in listed["items"][0]
+
+    # 普通用户无权管理秘钥
+    client.post("/api/auth/logout")
+    register_and_verify(client, "普通秘钥测试", "botkey-normal@example.com")
+    assert client.get("/api/admin/bot-keys").status_code == 403
+    assert client.post("/api/admin/bot-keys", json={"name": "越权"}).status_code == 403
+
+    # 缺少 / 错误的秘钥
+    assert client.get("/api/bot/me").status_code == 401
+    assert client.get("/api/bot/me", headers={"X-Bot-Key": "gtbot_wrong"}).status_code == 401
+
+    # 正确秘钥：返回系统机器人身份
+    me = client.get("/api/bot/me", headers={"X-Bot-Key": raw_key})
+    assert me.status_code == 200, me.text
+    me_data = me.json()
+    assert me_data["author"]["username"] == "系统机器人"
+    assert me_data["author"]["is_bot"] is True
+    assert me_data["bot_key"]["id"] == meta_key["id"]
+
+    # 系统机器人不出现在管理端用户列表、统计与站点用户数里
+    client.post("/api/auth/logout")
+    login_admin(client)
+    stats = client.get("/api/admin/stats").json()
+    assert stats["users"] == baseline_stats["users"] + 1  # 只多了普通秘钥测试用户
+    assert stats["active_users"] == baseline_stats["active_users"] + 1
+    users = client.get("/api/admin/users").json()["items"]
+    assert all(u["username"] != "系统机器人" and u["role"] != "bot" for u in users)
+    assert client.get("/api/meta").json()["stats"]["users"] == baseline_meta + 1
+    # 管理员不能手动改机器人账号
+    assert (
+        client.patch(f"/api/admin/users/{me_data['author']['id']}", json={"is_active": False}).status_code
+        == 400
+    )
+
+    # 停用后调用被拒绝，恢复后可继续调用
+    key_id = meta_key["id"]
+    stopped = client.post(f"/api/admin/bot-keys/{key_id}/toggle", json={"is_active": False})
+    assert stopped.status_code == 200
+    assert stopped.json()["bot_key"]["is_active"] is False
+    assert client.get("/api/bot/me", headers={"X-Bot-Key": raw_key}).status_code == 403
+
+    restored = client.post(f"/api/admin/bot-keys/{key_id}/toggle", json={"is_active": True})
+    assert restored.status_code == 200
+    assert restored.json()["bot_key"]["is_active"] is True
+    touch = client.get("/api/bot/me", headers={"X-Bot-Key": raw_key})
+    assert touch.status_code == 200
+    keys_after = client.get("/api/admin/bot-keys").json()["items"]
+    assert keys_after[0]["last_used_at"] is not None
+
+    # 删除秘钥后立即失效
+    deleted = client.delete(f"/api/admin/bot-keys/{key_id}")
+    assert deleted.status_code == 200
+    assert client.get("/api/bot/me", headers={"X-Bot-Key": raw_key}).status_code == 401
+    assert client.get("/api/admin/bot-keys").json()["total"] == 0
+
+    # 创建名称校验
+    assert client.post("/api/admin/bot-keys", json={"name": "  "}).status_code == 422
+
+
+def test_bot_post_crud_and_public_author_display(client: TestClient):
+    login_admin(client)
+    created_key = client.post("/api/admin/bot-keys", json={"name": "舆情同步"})
+    assert created_key.status_code == 201
+    raw_key = created_key.json()["key"]
+    headers = {"X-Bot-Key": raw_key}
+    client.post("/api/auth/logout")
+
+    payload = {
+        "title": "某地突发新闻热点速览",
+        "content": "这是一条由舆情机器人自动同步的新闻摘要，正文长度超过二十个字，用于验证发帖和展示。",
+        "category": "circle",
+        "tags": ["#舆情", "热点", "新闻", "测试"],
+    }
+    created = client.post("/api/bot/posts", headers=headers, json=payload)
+    assert created.status_code == 201, created.text
+    post = created.json()["post"]
+    post_id = post["id"]
+    assert post["author"]["username"] == "系统机器人"
+    assert post["author"]["is_bot"] is True
+    assert post["content"] == payload["content"]
+    assert post["tags"] == ["舆情", "热点", "新闻", "测试"]
+    assert post["is_owner"] is True
+
+    # 公开列表与详情显示为「系统机器人」+ 机器人标识
+    public_list = client.get("/api/posts", params={"q": "突发新闻热点速览"}).json()["items"]
+    item = next(p for p in public_list if p["id"] == post_id)
+    assert item["author"]["username"] == "系统机器人"
+    assert item["author"]["is_bot"] is True
+    assert item["following_author"] is False
+
+    detail = client.get(f"/api/posts/{post_id}")
+    assert detail.status_code == 200
+    assert detail.json()["post"]["author"]["is_bot"] is True
+
+    # 机器人列表 / 搜索 / 详情
+    bot_list = client.get("/api/bot/posts", headers=headers, params={"q": "舆情"}).json()
+    assert bot_list["total"] == 1
+    assert bot_list["items"][0]["id"] == post_id
+    assert bot_list["items"][0]["content"] == payload["content"]
+
+    bot_detail = client.get(f"/api/bot/posts/{post_id}", headers=headers)
+    assert bot_detail.status_code == 200
+    assert bot_detail.json()["post"]["title"] == payload["title"]
+
+    # 更新
+    updated = client.patch(
+        f"/api/bot/posts/{post_id}",
+        headers=headers,
+        json={
+            "title": "突发新闻热点更新版",
+            "content": "更新后的正文内容依然超过二十个字，用于验证机器人编辑接口和公开页面同步生效。",
+            "category": "work",
+            "tags": ["更新"],
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    up = updated.json()["post"]
+    assert up["title"] == "突发新闻热点更新版"
+    assert up["category"] == "work"
+    assert up["tags"] == ["更新"]
+    public_detail = client.get(f"/api/posts/{post_id}").json()["post"]
+    assert public_detail["title"] == "突发新闻热点更新版"
+    assert public_detail["category"] == "work"
+
+    # 机器人接口不支持媒体文件
+    media_attempt = client.post(
+        "/api/bot/posts",
+        headers=headers,
+        json={
+            **payload,
+            "media": [
+                {
+                    "object_key": "posts/1/2026/12/" + "a" * 32 + ".jpg",
+                    "media_type": "image",
+                }
+            ],
+        },
+    )
+    assert media_attempt.status_code == 400
+
+    # 普通用户发的帖子不能被机器人秘钥读取 / 修改 / 删除
+    register_and_verify(client, "普通人发帖", "human-post@example.com")
+    human_post = create_post(client, title="普通用户发的测试瓜").json()["post"]
+    assert client.get(f"/api/bot/posts/{human_post['id']}", headers=headers).status_code == 404
+    assert (
+        client.patch(
+            f"/api/bot/posts/{human_post['id']}", headers=headers, json={"title": "越权修改测试"}
+        ).status_code
+        == 404
+    )
+    assert client.delete(f"/api/bot/posts/{human_post['id']}", headers=headers).status_code == 404
+
+    # 普通用户不能关注系统机器人；推荐关注也不包含系统机器人
+    me = client.get("/api/bot/me", headers=headers).json()
+    assert client.post(f"/api/users/{me['author']['id']}/follow").status_code == 400
+    suggestions = client.get("/api/users/suggestions").json()["items"]
+    assert all(u["username"] != "系统机器人" and not u["is_bot"] for u in suggestions)
+
+    # 删除（软删）：公开不可见，机器人仍可读状态，不能继续编辑
+    client.post("/api/auth/logout")
+    assert client.delete(f"/api/bot/posts/{post_id}", headers=headers).status_code == 200
+    assert client.get(f"/api/posts/{post_id}").status_code == 404
+    deleted_detail = client.get(f"/api/bot/posts/{post_id}", headers=headers).json()["post"]
+    assert deleted_detail["status"] == "deleted"
+    assert client.get("/api/bot/posts", headers=headers).json()["total"] == 1  # 默认 all
+    assert (
+        client.get("/api/bot/posts", headers=headers, params={"status": "active"}).json()["total"]
+        == 0
+    )
+    assert (
+        client.patch(
+            f"/api/bot/posts/{post_id}", headers=headers, json={"title": "删除后还想改标题"}
+        ).status_code
+        == 409
+    )
+
+    # 管理员下架后机器人不能编辑，前台隐藏
+    second = client.post("/api/bot/posts", headers=headers, json=payload)
+    assert second.status_code == 201
+    second_id = second.json()["post"]["id"]
+    login_admin(client)
+    takedown = client.post(f"/api/admin/posts/{second_id}/takedown", json={"reason": "测试下架"})
+    assert takedown.status_code == 200
+    client.post("/api/auth/logout")
+    assert client.get(f"/api/posts/{second_id}").status_code == 404
+    assert (
+        client.patch(
+            f"/api/bot/posts/{second_id}", headers=headers, json={"title": "下架后还想改标题"}
+        ).status_code
+        == 409
+    )
+    # 管理端帖子列表中机器人作者正常带 is_bot
+    login_admin(client)
+    admin_posts = client.get("/api/admin/posts", params={"q": "突发新闻热点速览"}).json()["items"]
+    bot_admin_post = next(p for p in admin_posts if p["id"] == second_id)
+    assert bot_admin_post["author"]["username"] == "系统机器人"
+    assert bot_admin_post["author"]["is_bot"] is True

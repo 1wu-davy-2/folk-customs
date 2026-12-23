@@ -52,6 +52,8 @@ def suggestions(
     for user in users:
         if current and user.id == current.id:
             continue
+        if user.role == "bot":
+            continue
         if not user.is_active:
             continue
         if user.id in following_ids:
@@ -183,6 +185,8 @@ def follow_user(
     target = db.get(User, user_id)
     if not target or not target.is_active:
         raise HTTPException(status_code=404, detail="这位瓜友好像已经搬走了")
+    if target.role == "bot":
+        raise HTTPException(status_code=400, detail="系统机器人无需关注")
     if target.id == current.id:
         raise HTTPException(status_code=400, detail="不能关注自己哦")
     exists = db.scalars(

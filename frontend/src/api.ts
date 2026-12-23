@@ -1,4 +1,6 @@
 import type {
+  AdminBotKey,
+  AdminBotKeyList,
   AdminComment,
   AdminList,
   AdminNotification,
@@ -344,6 +346,19 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(is_active === undefined ? {} : { is_active }),
       }),
+    botKeys: () => request<AdminBotKeyList>('/admin/bot-keys'),
+    createBotKey: (name: string) =>
+      request<{ key: string; bot_key: AdminBotKey }>('/admin/bot-keys', {
+        method: 'POST',
+        body: JSON.stringify({ name }),
+      }),
+    toggleBotKey: (id: number, is_active: boolean) =>
+      request<{ bot_key: AdminBotKey }>(`/admin/bot-keys/${id}/toggle`, {
+        method: 'POST',
+        body: JSON.stringify({ is_active }),
+      }),
+    deleteBotKey: (id: number) =>
+      request<{ ok: boolean }>(`/admin/bot-keys/${id}`, { method: 'DELETE' }),
   },
 };
 
