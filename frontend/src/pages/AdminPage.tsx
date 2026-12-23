@@ -1644,8 +1644,11 @@ export function AdminPage() {
                   <span className="bot-key-guide-dot">·</span>
                   <span className="bot-key-guide-label">鉴权请求头</span>
                   <code>X-Bot-Key: gtbot_...</code>
+                  <span className="bot-key-guide-dot">·</span>
+                  <span className="bot-key-guide-label">接口手册</span>
+                  <code>/api/bot/guide</code>
                 </div>
-                <p>支持查询、发布、读取、编辑、删除瓜贴；完整秘钥只在创建时显示一次，请妥善保存。</p>
+                <p>支持查询、发布、读取、编辑、删除瓜贴；AI Agent 可直接读取 <code>/api/bot/guide</code> 获取完整调用手册；完整秘钥只在创建时显示一次，请妥善保存。</p>
               </div>
 
               <div className="admin-table-wrap">

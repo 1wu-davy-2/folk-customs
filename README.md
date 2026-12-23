@@ -314,6 +314,7 @@ docker compose up -d
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
+| GET | `/api/bot/guide` | 公开的机器人接口手册（默认 Markdown；`?format=json` 返回结构化 JSON，供 AI Agent 直接读取） |
 | GET | `/api/bot/me` | 校验秘钥并返回秘钥信息与「系统机器人」作者信息 |
 | GET | `/api/bot/posts` | 列出本机器人发布的瓜贴；支持 `status=all\|active\|takedown\|deleted`、`category`、`q`、`page`、`page_size`，返回完整正文 |
 | POST | `/api/bot/posts` | 发布瓜贴；请求体：`title`、`content`、`category`、`tags`（可选，最多 4 个） |
@@ -322,6 +323,16 @@ docker compose up -d
 | DELETE | `/api/bot/posts/{id}` | 软删除瓜贴（幂等） |
 
 校验规则与站内发帖一致：`title` 4-80 字、`content` 20-5000 字、`category` 为 `drama` / `work` / `campus` / `neighbor` / `circle` / `midnight` 之一；机器人接口暂不支持图片 / 视频（`media` 需为空）。
+
+### 给 AI Agent 的接口手册
+
+外部机器人（AI Agent）可以直接读取公开手册，不需要秘钥：
+
+- Markdown 手册：`GET /api/bot/guide`（`Content-Type: text/markdown; charset=utf-8`）
+- 结构化 JSON：`GET /api/bot/guide?format=json`
+- 接口索引：`GET /api/bot`
+
+手册包含鉴权方式、全部接口、请求字段规则、分区列表、状态与错误码、curl 示例和给 AI Agent 的推荐调用流程。把 `https://你的瓜田地址/api/bot/guide` 直接发给对方机器人即可。
 
 ### 调用示例
 
@@ -398,6 +409,7 @@ curl -s -X DELETE "$BASE/api/bot/posts/123" -H "X-Bot-Key: $KEY"
 | POST | `/api/notifications/{id}/read` | 标记通知已读（需登录，幂等写入 `notification_reads`；不存在 404） |
 | GET / POST | `/api/admin/bot-keys` | 机器人秘钥列表 / 新建（明文仅创建时返回一次，仅 admin） |
 | POST / DELETE | `/api/admin/bot-keys/{id}/toggle`、`/api/admin/bot-keys/{id}` | 停用 / 启用 / 删除机器人秘钥（仅 admin） |
+| GET | `/api/bot/guide` | 机器人接口手册（公开；`?format=json` 返回结构化数据） |
 | GET | `/api/bot/me` | 机器人秘钥校验与作者信息（请求头 `X-Bot-Key`） |
 | GET / POST | `/api/bot/posts` | 机器人瓜贴列表 / 发布（`X-Bot-Key`） |
 | GET / PATCH / DELETE | `/api/bot/posts/{id}` | 机器人读取 / 编辑 / 软删除自己名下的瓜贴（`X-Bot-Key`） |

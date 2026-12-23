@@ -84,4 +84,9 @@ app.include_router(bot.router, prefix="/api")
 
 @app.get("/api")
 def api_root():
-    return {"name": "瓜田 GUA TIAN API", "docs": "/api/docs", "health": "/api/health"}
+    return {
+        "name": "瓜田 GUA TIAN API",
+        "docs": "/api/docs",
+        "health": "/api/health",
+        "bot_guide": "/api/bot/guide",
+    }

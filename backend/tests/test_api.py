@@ -2061,6 +2061,61 @@ def test_upload_presign_purpose_notification(client: TestClient, fake_oss: dict)
 # --------------------------------------------------------------------------- #
 
 
+def test_bot_guide_is_public_and_machine_readable(client: TestClient):
+    index = client.get("/api/bot")
+    assert index.status_code == 200
+    assert index.json()["guide"] == "/api/bot/guide"
+    assert index.json()["guide_json"] == "/api/bot/guide?format=json"
+
+    root = client.get("/api").json()
+    assert root["bot_guide"] == "/api/bot/guide"
+
+    # 公开可读，不需要机器人秘钥
+    md = client.get("/api/bot/guide")
+    assert md.status_code == 200
+    assert md.headers["content-type"].startswith("text/markdown")
+    text = md.text
+    for needle in (
+        "X-Bot-Key",
+        "/api/bot/me",
+        "/api/bot/posts",
+        "/api/bot/posts/{id}",
+        "系统机器人",
+        "circle",
+        "20-5000",
+        "不支持图片",
+    ):
+        assert needle in text
+
+    structured = client.get("/api/bot/guide", params={"format": "json"})
+    assert structured.status_code == 200
+    assert structured.headers["content-type"].startswith("application/json")
+    guide = structured.json()
+    assert guide["auth"]["header"] == "X-Bot-Key"
+    assert guide["auth"]["format"] == "gtbot_..."
+    paths = {item["path"] for item in guide["endpoints"]}
+    assert {
+        "/api/bot/guide",
+        "/api/bot/me",
+        "/api/bot/posts",
+        "/api/bot/posts/{id}",
+    }.issubset(paths)
+    allowed = [item["key"] for item in guide["payload_rules"]["category"]["allowed"]]
+    assert allowed == ["drama", "work", "campus", "neighbor", "circle", "midnight"]
+    assert guide["payload_rules"]["title"]["min_length"] == 4
+    assert guide["payload_rules"]["title"]["max_length"] == 80
+    assert guide["payload_rules"]["content"]["min_length"] == 20
+    assert guide["payload_rules"]["content"]["max_length"] == 5000
+    assert guide["payload_rules"]["tags"]["max_count"] == 4
+    assert guide["payload_rules"]["media"]["supported"] is False
+    assert set(guide["post_status_values"]) == {"active", "takedown", "deleted"}
+    assert guide["error_codes"]["401"]
+    assert guide["error_codes"]["409"]
+
+    bad_format = client.get("/api/bot/guide", params={"format": "html"})
+    assert bad_format.status_code == 400
+
+
 def test_bot_key_admin_lifecycle_and_auth(client: TestClient):
     admin = login_admin(client)
     baseline_stats = client.get("/api/admin/stats").json()

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from ..bot_guide import build_bot_guide, render_bot_guide_markdown
 from ..constants import CATEGORY_MAP
 from ..database import get_db
 from ..deps import get_current_bot_key
@@ -38,6 +40,42 @@ def _own_post(db: Session, post_id: int, bot_id: int) -> Post:
     if post is None or post.user_id != bot_id:
         raise HTTPException(status_code=404, detail="这颗瓜不在了")
     return post
+
+
+@router.get("")
+def bot_index():
+    return {
+        "name": "瓜田 GUA TIAN 机器人接口",
+        "guide": "/api/bot/guide",
+        "guide_json": "/api/bot/guide?format=json",
+        "openapi": "/api/openapi.json",
+        "auth_header": "X-Bot-Key",
+    }
+
+
+@router.get(
+    "/guide",
+    summary="机器人接口手册（公开，供外部机器人 / AI Agent 读取）",
+    responses={
+        200: {
+            "description": "Markdown 手册，或通过 ?format=json 获取结构化 JSON",
+            "content": {
+                "text/markdown": {"schema": {"type": "string"}},
+                "application/json": {"schema": {"type": "object"}},
+            },
+        }
+    },
+)
+def bot_guide(format: str = Query("markdown", description="markdown（默认）或 json")) -> Response:
+    fmt = (format or "markdown").strip().lower()
+    if fmt == "json":
+        return JSONResponse(content=build_bot_guide())
+    if fmt in {"markdown", "md"}:
+        return PlainTextResponse(
+            render_bot_guide_markdown(),
+            media_type="text/markdown; charset=utf-8",
+        )
+    raise HTTPException(status_code=400, detail="format 仅支持 markdown 或 json")
 
 
 @router.get("/me")
