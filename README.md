@@ -334,6 +334,8 @@ docker compose up -d
 
 手册包含鉴权方式、全部接口、请求字段规则、分区列表、状态与错误码、curl 示例和给 AI Agent 的推荐调用流程。把 `https://你的瓜田地址/api/bot/guide` 直接发给对方机器人即可。
 
+> 如果通过 ngrok 等临时隧道访问，Base URL 直接使用隧道日志输出的原始 HTTPS 地址，不要使用第三方短链；除 `X-Bot-Key` 外，建议携带 `User-Agent: GuatianBot/1.0`，并按隧道要求附加 `ngrok-skip-browser-warning: true`。若返回 `403` 纯文本而不是瓜田 JSON，先确认请求是到达了瓜田服务而不是被隧道 / 代理拦截。
+
 ### 调用示例
 
 ```bash

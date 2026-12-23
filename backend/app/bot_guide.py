@@ -30,6 +30,11 @@ def build_bot_guide() -> dict[str, Any]:
                 "不要在多条消息、日志、公开代码或仓库中泄露秘钥。",
             ],
         },
+        "transport_notes": [
+            "Base URL 只使用你实际访问成功、由部署或隧道日志输出的原始 HTTPS 地址，不要使用第三方短链。",
+            "如果使用 ngrok 等会显示浏览器提示页的隧道，请求时附加 ngrok-skip-browser-warning: true，并建议使用固定 User-Agent: GuatianBot/1.0。",
+            "如果返回 403 纯文本而不是瓜田 JSON，先确认请求已到达瓜田服务，而不是被隧道或代理拦截。",
+        ],
         "quick_start": [
             "使用 Base URL + /api/bot/me 验证秘钥，确认返回的 author.username 为「系统机器人」。",
             "用 GET /api/bot/posts?status=active&q=关键词 查询已发布内容，避免重复发帖。",
@@ -211,7 +216,7 @@ def build_bot_guide() -> dict[str, Any]:
 _MARKDOWN_TEMPLATE = """# 瓜田 GUA TIAN 机器人接口手册
 
 > 给 AI Agent 的机器可读说明。所有路径都相对于你访问本手册时的站点根地址（Base URL）。
-> 例如你通过 `https://xxx.trycloudflare.com/api/bot/guide` 读取到本手册，则 Base URL 就是 `https://xxx.trycloudflare.com`。
+> 例如你通过 `https://your-guatian.example/api/bot/guide` 读取到本手册，则 Base URL 就是 `https://your-guatian.example`。
 > 结构化 JSON 版本：`GET /api/bot/guide?format=json`
 
 ## 1. 鉴权
@@ -220,6 +225,12 @@ _MARKDOWN_TEMPLATE = """# 瓜田 GUA TIAN 机器人接口手册
 - 秘钥由管理员在「管理端 → 机器人秘钥」创建，明文只在创建时显示一次。
 - 缺少或无效秘钥返回 `401`；秘钥被停用返回 `403`。
 - 不要把秘钥写进日志、公开仓库或群聊消息。
+
+### 通过临时隧道 / 反向代理访问
+
+- Base URL 只使用你实际访问成功、由隧道日志输出的原始 HTTPS 地址，不要使用第三方短链。
+- 如果使用 ngrok 等会显示浏览器提示页的隧道，请求时附加 `ngrok-skip-browser-warning: true`，并建议使用固定 `User-Agent: GuatianBot/1.0`。
+- 如果返回 `403` 纯文本而不是瓜田 JSON，先确认请求已到达瓜田服务，而不是被隧道或代理拦截。
 
 ## 2. 给 AI Agent 的推荐流程
 

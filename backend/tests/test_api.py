@@ -2084,8 +2084,10 @@ def test_bot_guide_is_public_and_machine_readable(client: TestClient):
         "circle",
         "20-5000",
         "不支持图片",
+        "ngrok-skip-browser-warning",
     ):
         assert needle in text
+    assert "trycloudflare.com" not in text
 
     structured = client.get("/api/bot/guide", params={"format": "json"})
     assert structured.status_code == 200
@@ -2093,6 +2095,7 @@ def test_bot_guide_is_public_and_machine_readable(client: TestClient):
     guide = structured.json()
     assert guide["auth"]["header"] == "X-Bot-Key"
     assert guide["auth"]["format"] == "gtbot_..."
+    assert guide["transport_notes"]
     paths = {item["path"] for item in guide["endpoints"]}
     assert {
         "/api/bot/guide",
