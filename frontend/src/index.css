@@ -5713,7 +5713,7 @@ a.media-link:hover img {
   }
 
   .publish-page {
-    padding-bottom: 118px;
+    padding-bottom: 164px;
   }
 
   .publish-mobile-bar {
@@ -5721,7 +5721,7 @@ a.media-link:hover img {
     position: fixed;
     left: 0;
     right: 0;
-    bottom: calc(70px + env(safe-area-inset-bottom));
+    bottom: calc(76px + env(safe-area-inset-bottom));
     z-index: 85;
     align-items: center;
     gap: 10px;
