@@ -55,6 +55,7 @@ export interface UploadConfig {
   max_video_mb: number;
   accept: { image: string[]; video: string[] };
   presign_expire: number;
+  max_notification_images?: number;
 }
 
 export interface PresignResponse {
@@ -66,6 +67,7 @@ export interface PresignResponse {
   media_type: 'image' | 'video';
   mime_type: string;
   original_name: string;
+  purpose?: 'post' | 'notification';
 }
 
 export interface Post {
@@ -232,12 +234,31 @@ export interface AdminList<T> {
 
 export type NotificationLevel = 'info' | 'success' | 'warning';
 
+export interface NotificationImage {
+  object_key?: string;
+  url: string;
+  original_name?: string;
+  mime_type?: string;
+}
+
+export interface NotificationImagePayload {
+  object_key: string;
+  original_name?: string;
+  mime_type?: string;
+  size_bytes?: number;
+}
+
+export type NotificationEffectiveStatus = 'active' | 'scheduled' | 'ended' | 'inactive';
+
 export interface UserNotification {
   id: number;
   title: string;
   content: string;
   level: NotificationLevel;
   created_at: string;
+  images: NotificationImage[];
+  start_at?: string | null;
+  end_at?: string | null;
 }
 
 export interface NotificationUnreadResponse {
@@ -256,6 +277,10 @@ export interface AdminNotification {
   created_at: string;
   updated_at: string;
   read_count: number;
+  start_at: string | null;
+  end_at: string | null;
+  effective_status: NotificationEffectiveStatus;
+  images: NotificationImage[];
 }
 
 export interface AdminNotificationPayload {
@@ -263,6 +288,9 @@ export interface AdminNotificationPayload {
   content: string;
   level: NotificationLevel;
   is_active: boolean;
+  start_at?: string | null;
+  end_at?: string | null;
+  images?: NotificationImagePayload[];
 }
 
 export interface AdminNotificationList {

@@ -22,7 +22,7 @@
 - **违规下架（三态）**：帖子分为正常 / 已下架 / 已删除三态（优先级 deleted > takedown）。管理端可对违规帖执行「违规下架」（记录下架时间、操作人、原因）或「恢复上架」；已下架帖对普通用户与作者完全隐藏——详情 404、列表不可见、禁止互动与评论，可随时恢复；彻底删除同步清理 OSS 对象。
 - **僵尸用户（机器人）**：机器人独立存于 `bot_users` 表，绝不写入真实 users 表；由环境变量 `BOT_ENABLED` 开关、`BOT_TICK_SECONDS` 控制调度间隔，首次补量后按 tick 产生少量点赞 / 评论；多 worker 通过数据库调度锁去重，机器人互动不影响真实用户与站点统计。
 - **游客内容限制**：未登录游客在信息流只看到短摘要、不下发媒体；详情页仅返回截断预览并隐藏评论区，引导登录 / 注册后查看完整正文、图片视频与全部评论；已登录用户（含管理员）体验与第一轮完全一致。
-- **系统通知 / 全局弹窗提醒**：管理端「通知管理」支持增删改查、启用 / 停用、搜索与状态筛选、分页，并展示每条通知的已读人数。启用中的未读通知会在站点主页面以全局弹窗逐条提醒（暖纸 + 深绿 + 珊瑚红风格，适配手机端）；登录用户关闭 / 确认即调用后端写入已读记录、不再弹出；游客以 localStorage 记录已读 ID 兜底；登录 / 注册 / 管理端等独立页面不弹，切换账号后自动重新拉取。
+- **系统通知 / 全局弹窗提醒**：管理端「通知管理」支持增删改查、启用 / 停用、搜索与状态筛选、分页，并展示每条通知的已读人数。通知支持**生效时间窗口**（`start_at` 为空=立即生效，`end_at` 为空=不自动结束，窗口外不推送给用户；管理端列表按服务端时间展示「展示中 / 未开始 / 已结束 / 已停用」）、**Markdown 正文**（工具栏 + 实时预览，旧纯文本通知兼容）、**附加照片**（最多 9 张，经 OSS 直传；编辑可增删，删除通知或移除图片时清理 OSS 对象）。启用且在时间窗内的未读通知会在站点主页面以全局弹窗逐条提醒（暖纸 + 深绿 + 珊瑚红风格，Markdown 安全渲染、照片图集与灯箱大图，适配手机端）；登录用户关闭 / 确认即调用后端写入已读记录、不再弹出；游客以 localStorage 记录已读 ID 兜底；登录 / 注册 / 管理端等独立页面不弹，切换账号后自动重新拉取。
 - **管理端表格与状态展示**：帖子 / 评论表格带状态徽标（正常 / 已下架 / 已删除），窄屏横向滚动，按钮与徽标不换行；「违规下架 / 恢复上架」均有二次确认弹窗，概览展示已下架与已删除数量。
 - **会话安全**：httpOnly Cookie 保存令牌（不写入 localStorage）；access token 30 分钟过期后前端自动无感刷新；refresh token 每次刷新都轮换并滑动续期 7 天；检测到旧 refresh 被复用会撤销整个登录会话族。
 - **吃瓜信息流**：六个分区（情感抓马、职场人间、校园树洞、邻里奇谈、圈内速报、深夜闲聊），支持最新 / 最热 / 关注排序、分区筛选、关键词搜索、分页加载。
@@ -316,7 +316,7 @@ docker compose up -d
 | POST | `/api/auth/logout` | 退出登录并清除 Cookie |
 | GET | `/api/auth/me` | 当前登录用户（未登录返回 `null`） |
 | GET | `/api/uploads/config` | 上传开关、大小限制与允许的 MIME（公开） |
-| POST | `/api/uploads/presign` | 获取 OSS 直传预签名 PUT URL（需登录） |
+| POST | `/api/uploads/presign` | 获取 OSS 直传预签名 PUT URL（需登录；`purpose=notification` 时仅图片，object_key 前缀 `notifications/{admin_id}/...`） |
 | GET | `/api/posts` | 帖子列表：`sort=latest\|hot\|following`、`category`、`q`、`author_id`、`bookmarked`、`page`、`page_size` |
 | POST | `/api/posts` | 发布帖子，可附带 `media` 元数据（需登录） |
 | GET | `/api/posts/{id}` | 帖子详情（浏览数 +1，含 `media` 签名 URL） |
@@ -336,10 +336,10 @@ docker compose up -d
 | POST | `/api/admin/posts/{id}/takedown`、`/untakedown` | 管理端违规下架 / 恢复上架（仅 admin） |
 | GET / DELETE | `/api/admin/comments`、`/api/admin/comments/{id}` | 管理端评论列表（含已删）/ 彻底删除（仅 admin） |
 | POST | `/api/admin/comments/{id}/soft-delete`、`/restore` | 管理端软删 / 恢复评论及回复（仅 admin） |
-| GET / POST | `/api/admin/notifications` | 通知列表（`q`、`status=all\|active\|inactive`、分页，含 `read_count`）/ 新建通知（仅 admin） |
-| GET / PATCH / DELETE | `/api/admin/notifications/{id}` | 通知详情 / 编辑 / 删除（仅 admin） |
+| GET / POST | `/api/admin/notifications` | 通知列表（`q`、`status=all\|active\|inactive`、分页，含 `read_count`、`start_at`、`end_at`、`effective_status`、`images`）/ 新建通知（支持 `start_at`/`end_at` ISO 时间、`images` 图片列表；仅 admin） |
+| GET / PATCH / DELETE | `/api/admin/notifications/{id}` | 通知详情 / 编辑（部分更新，支持清空时间与图片、校验 `end_at > start_at`）/ 删除（仅 admin，清理关联 OSS 图片） |
 | POST | `/api/admin/notifications/{id}/toggle` | 启用 / 停用通知（可传 `{is_active}`，不传取反；仅 admin） |
-| GET | `/api/notifications/unread` | 获取未读的启用通知：登录用户过滤已读，游客返回全部启用；按发布时间升序 |
+| GET | `/api/notifications/unread` | 获取未读的生效中通知（启用且当前 UTC 在 `[start_at, end_at)` 内）：登录用户过滤已读，游客返回全部生效通知；含 Markdown 正文与图片签名 URL；按发布时间升序 |
 | POST | `/api/notifications/{id}/read` | 标记通知已读（需登录，幂等写入 `notification_reads`；不存在 404） |
 
 完整交互式文档见 `/api/docs`。

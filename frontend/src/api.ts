@@ -187,7 +187,13 @@ export const api = {
   },
   uploads: {
     config: () => request<UploadConfig>('/uploads/config'),
-    presign: (payload: { filename: string; content_type: string; size_bytes: number; media_type: 'image' | 'video' }) =>
+    presign: (payload: {
+      filename: string;
+      content_type: string;
+      size_bytes: number;
+      media_type: 'image' | 'video';
+      purpose?: 'post' | 'notification';
+    }) =>
       request<PresignResponse>('/uploads/presign', {
         method: 'POST',
         body: JSON.stringify(payload),

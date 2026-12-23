@@ -86,3 +86,7 @@ MEDIA_KEY_RE = re.compile(
 MEDIA_TOKEN_RE = re.compile(r"【(?:图|视频)\d+】")
 MAX_IMAGES_PER_POST = 9
 MAX_VIDEOS_PER_POST = 1
+NOTIFICATION_IMAGE_KEY_RE = re.compile(
+    r"^notifications/(\d+)/\d{4}/\d{2}/[0-9a-f]{32}\.(jpg|jpeg|png|webp|gif)$"
+)
+MAX_NOTIFICATION_IMAGES = 9

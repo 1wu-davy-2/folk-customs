@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 
 from .config import settings
 from .constants import (
@@ -10,9 +11,11 @@ from .constants import (
     IMAGE_EXTS,
     IMAGE_MIME_EXT,
     MAX_IMAGES_PER_POST,
+    MAX_NOTIFICATION_IMAGES,
     MAX_VIDEOS_PER_POST,
     MEDIA_KEY_RE,
     MEDIA_TOKEN_RE,
+    NOTIFICATION_IMAGE_KEY_RE,
     USERNAME_RE,
     VIDEO_EXTS,
     VIDEO_MIME_EXT,
@@ -184,6 +187,7 @@ class PresignUploadIn(BaseModel):
     content_type: str
     media_type: str
     size_bytes: int
+    purpose: str = "post"
 
     @field_validator("filename")
     @classmethod
@@ -209,6 +213,14 @@ class PresignUploadIn(BaseModel):
             raise ValueError("媒体类型不正确")
         return cleaned
 
+    @field_validator("purpose")
+    @classmethod
+    def validate_purpose(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if cleaned not in {"post", "notification"}:
+            raise ValueError("上传用途不正确")
+        return cleaned
+
     @model_validator(mode="after")
     def validate_upload(self) -> "PresignUploadIn":
         allowed = IMAGE_MIME_EXT if self.media_type == "image" else VIDEO_MIME_EXT
@@ -219,6 +231,8 @@ class PresignUploadIn(BaseModel):
         max_mb = settings.oss_max_image_mb if self.media_type == "image" else settings.oss_max_video_mb
         if self.size_bytes > max_mb * 1024 * 1024:
             raise ValueError(f"单个{'图片' if self.media_type == 'image' else '视频'}不能超过 {max_mb}MB")
+        if self.purpose == "notification" and self.media_type != "image":
+            raise ValueError("通知仅支持上传图片")
         return self
 
 
@@ -437,11 +451,66 @@ def _clean_notification_level(value: object) -> str:
     return value
 
 
+def _normalize_utc_naive(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+class NotificationImageIn(BaseModel):
+    object_key: str
+    original_name: str = ""
+    mime_type: str = ""
+    size_bytes: int = 0
+
+    @field_validator("object_key")
+    @classmethod
+    def validate_key(cls, value: str) -> str:
+        value = value.strip()
+        if not NOTIFICATION_IMAGE_KEY_RE.fullmatch(value):
+            raise ValueError("通知图片标识不正确")
+        return value
+
+    @field_validator("original_name")
+    @classmethod
+    def validate_original_name(cls, value: str) -> str:
+        return value.replace("\\", "/").split("/")[-1].strip()[:180]
+
+    @field_validator("size_bytes")
+    @classmethod
+    def validate_size(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("图片大小不正确")
+        return value
+
+    @model_validator(mode="after")
+    def fill_mime(self) -> "NotificationImageIn":
+        ext = "." + self.object_key.rsplit(".", 1)[-1].lower()
+        mime = EXT_MIME.get(ext, "")
+        if not mime.startswith("image/"):
+            raise ValueError("通知图片标识不正确")
+        self.mime_type = mime
+        return self
+
+
+def _check_notification_images(images: list[NotificationImageIn]) -> None:
+    keys = [img.object_key for img in images]
+    if len(keys) > MAX_NOTIFICATION_IMAGES:
+        raise ValueError("最多上传 9 张图片")
+    if len(set(keys)) != len(keys):
+        raise ValueError("不能重复添加同一张图片")
+
+
 class NotificationCreateIn(BaseModel):
     title: str
     content: str
     level: str = "info"
     is_active: bool = True
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+    images: list[NotificationImageIn] = []
 
     @field_validator("title")
     @classmethod
@@ -458,12 +527,27 @@ class NotificationCreateIn(BaseModel):
     def validate_level(cls, value: str) -> str:
         return _clean_notification_level(value)
 
+    @field_validator("start_at", "end_at")
+    @classmethod
+    def normalize_time(cls, value: datetime | None) -> datetime | None:
+        return _normalize_utc_naive(value)
+
+    @model_validator(mode="after")
+    def validate_images_window(self) -> "NotificationCreateIn":
+        _check_notification_images(self.images)
+        if self.start_at is not None and self.end_at is not None and self.end_at <= self.start_at:
+            raise ValueError("结束时间必须晚于开启时间")
+        return self
+
 
 class NotificationUpdateIn(BaseModel):
     title: str | None = None
     content: str | None = None
     level: str | None = None
     is_active: bool | None = None
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+    images: list[NotificationImageIn] | None = None
 
     @field_validator("title")
     @classmethod
@@ -479,3 +563,15 @@ class NotificationUpdateIn(BaseModel):
     @classmethod
     def validate_level(cls, value: str | None) -> str | None:
         return None if value is None else _clean_notification_level(value)
+
+    @field_validator("start_at", "end_at")
+    @classmethod
+    def normalize_time(cls, value: datetime | None) -> datetime | None:
+        return _normalize_utc_naive(value)
+
+    @model_validator(mode="after")
+    def validate_images_window(self) -> "NotificationUpdateIn":
+        _check_notification_images(self.images or [])
+        if self.start_at is not None and self.end_at is not None and self.end_at <= self.start_at:
+            raise ValueError("结束时间必须晚于开启时间")
+        return self

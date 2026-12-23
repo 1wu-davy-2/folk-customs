@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -18,7 +18,12 @@ def list_unread_notifications(
     db: Session = Depends(get_db),
     current: User | None = Depends(get_current_user_optional),
 ):
-    stmt = select(Notification).where(Notification.is_active.is_(True))
+    now = utcnow()
+    stmt = select(Notification).where(
+        Notification.is_active.is_(True),
+        or_(Notification.start_at.is_(None), Notification.start_at <= now),
+        or_(Notification.end_at.is_(None), Notification.end_at > now),
+    )
     if current is not None:
         read_ids = select(NotificationRead.notification_id).where(
             NotificationRead.user_id == current.id

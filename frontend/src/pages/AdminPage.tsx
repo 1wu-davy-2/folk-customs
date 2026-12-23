@@ -1,29 +1,42 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
   Ban,
   Bell,
+  Bold,
   Bot,
+  Code,
+  Code2,
   FileText,
+  Heading2,
+  Image as ImageIcon,
+  Italic,
   LayoutDashboard,
+  Link as LinkIcon,
+  List,
+  ListOrdered,
   LogOut,
   MessageSquare,
   Pencil,
   Plus,
   Power,
   PowerOff,
+  Quote,
   RotateCcw,
   Search,
   Shield,
   ShieldCheck,
+  Strikethrough,
   Trash2,
   UserCheck,
   Users,
+  X,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, uploadFileToOss } from '../api';
 import { Brand } from '../components/Brand';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { MarkdownView, markdownToPlainText } from '../components/MarkdownView';
 import { PageLoader } from '../components/Skeleton';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
@@ -34,7 +47,9 @@ import type {
   AdminPost,
   AdminStats,
   AdminUser,
+  NotificationEffectiveStatus,
   NotificationLevel,
+  UploadConfig,
 } from '../types';
 import { cx, excerptOf, formatCount, formatDate, formatRelativeTime, getErrorMessage } from '../utils';
 
@@ -57,18 +72,73 @@ interface NotifFormState {
   content: string;
   level: NotificationLevel;
   is_active: boolean;
+  start_at: string;
+  end_at: string;
+}
+
+interface NotifImageItem {
+  key: string;
+  object_key?: string;
+  url: string;
+  original_name: string;
+  mime_type: string;
+  size_bytes: number;
+  uploading?: boolean;
+  progress?: number;
+  error?: string;
+  isNew?: boolean;
 }
 
 const POST_PAGE_SIZE = 10;
 const USER_PAGE_SIZE = 20;
 const COMMENT_PAGE_SIZE = 20;
 const NOTIF_PAGE_SIZE = 10;
+const MAX_NOTIF_IMAGES = 9;
+const NOTIF_IMAGE_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif';
+const NOTIF_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+
+const NOTIF_STATUS_META: Record<NotificationEffectiveStatus, { label: string; cls: string }> = {
+  active: { label: '展示中', cls: 'badge-active' },
+  scheduled: { label: '未开始', cls: 'badge-scheduled' },
+  ended: { label: '已结束', cls: 'badge-ended' },
+  inactive: { label: '已停用', cls: 'badge-inactive' },
+};
 
 const NOTIF_LEVEL_OPTIONS: { value: NotificationLevel; label: string }[] = [
   { value: 'info', label: '通知' },
   { value: 'success', label: '喜报' },
   { value: 'warning', label: '重要提醒' },
 ];
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/** 服务端 ISO(UTC) → datetime-local 本地显示值（YYYY-MM-DDTHH:mm）。 */
+function toLocalInput(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(
+    date.getHours(),
+  )}:${pad2(date.getMinutes())}`;
+}
+
+/** datetime-local 本地值 → ISO UTC 字符串；空值返回 null。 */
+function toIsoFromLocal(value: string): string | null {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString();
+}
+
+/** 本地时区格式化展示（列表时间段列）。 */
+function formatDateTimeLocal(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '—';
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(
+    date.getHours(),
+  )}:${pad2(date.getMinutes())}`;
+}
 
 export function AdminPage() {
   const { user, logout } = useAuth();
@@ -113,9 +183,17 @@ export function AdminPage() {
     content: '',
     level: 'info',
     is_active: true,
+    start_at: '',
+    end_at: '',
   });
   const [notifFormError, setNotifFormError] = useState('');
   const [notifSaving, setNotifSaving] = useState(false);
+  const [notifImages, setNotifImages] = useState<NotifImageItem[]>([]);
+  const [notifUploadConfig, setNotifUploadConfig] = useState<UploadConfig | null>(null);
+  const [notifConfigError, setNotifConfigError] = useState('');
+  const [notifPreviewTab, setNotifPreviewTab] = useState<'edit' | 'preview'>('edit');
+  const contentTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const notifFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -311,9 +389,37 @@ export function AdminPage() {
     }
   };
 
+  const loadNotifUploadConfig = useCallback(async () => {
+    setNotifConfigError('');
+    try {
+      const res = await api.uploads.config();
+      setNotifUploadConfig(res);
+    } catch (err) {
+      setNotifConfigError(getErrorMessage(err, '图片上传服务暂时不可用'));
+    }
+  }, []);
+
+  const revokeNotifImageUrls = useCallback((list: NotifImageItem[]) => {
+    list.forEach((item) => {
+      if (item.isNew && item.url) URL.revokeObjectURL(item.url);
+    });
+  }, []);
+
   const openCreateNotif = () => {
-    setNotifForm({ title: '', content: '', level: 'info', is_active: true });
+    const now = new Date();
+    const end = new Date(now.getTime() + 7 * 24 * 3600 * 1000);
+    setNotifForm({
+      title: '',
+      content: '',
+      level: 'info',
+      is_active: true,
+      start_at: toLocalInput(now.toISOString()),
+      end_at: toLocalInput(end.toISOString()),
+    });
+    setNotifImages([]);
     setNotifFormError('');
+    setNotifPreviewTab('edit');
+    void loadNotifUploadConfig();
     setNotifModal({ mode: 'create' });
   };
 
@@ -323,16 +429,191 @@ export function AdminPage() {
       content: notification.content,
       level: notification.level,
       is_active: notification.is_active,
+      start_at: toLocalInput(notification.start_at),
+      end_at: toLocalInput(notification.end_at),
     });
+    setNotifImages(
+      (notification.images ?? []).map((img, idx) => ({
+        key: `existing-${img.object_key || idx}`,
+        object_key: img.object_key,
+        url: img.url,
+        original_name: img.original_name || '',
+        mime_type: img.mime_type || '',
+        size_bytes: 0,
+      })),
+    );
     setNotifFormError('');
+    setNotifPreviewTab('edit');
+    void loadNotifUploadConfig();
     setNotifModal({ mode: 'edit', notification });
   };
 
   const closeNotifModal = () => {
     if (notifSaving) return;
+    revokeNotifImageUrls(notifImages);
+    setNotifImages([]);
     setNotifModal(null);
     setNotifFormError('');
   };
+
+  const removeNotifImage = (key: string) => {
+    setNotifImages((prev) => {
+      const target = prev.find((it) => it.key === key);
+      if (target?.isNew && target.url) URL.revokeObjectURL(target.url);
+      return prev.filter((it) => it.key !== key);
+    });
+  };
+
+  const handleNotifFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    if (notifFileInputRef.current) notifFileInputRef.current.value = '';
+    if (!notifUploadConfig?.enabled) {
+      toast('图片上传服务尚未配置，暂时无法上传图片', 'info');
+      return;
+    }
+    const maxMb = notifUploadConfig.max_image_mb || 10;
+    const room = MAX_NOTIF_IMAGES - notifImages.length;
+    if (room <= 0) {
+      toast(`最多上传 ${MAX_NOTIF_IMAGES} 张图片`, 'info');
+      return;
+    }
+    const allFiles = Array.from(fileList);
+    if (allFiles.length > room) {
+      toast(`最多上传 ${MAX_NOTIF_IMAGES} 张图片`, 'info');
+    }
+    const files = allFiles.slice(0, room);
+
+    for (const file of files) {
+      if (!NOTIF_IMAGE_TYPES.includes(file.type)) {
+        toast(`不支持的文件类型：${file.name}`, 'error');
+        continue;
+      }
+      if (file.size <= 0) {
+        toast(`${file.name} 是空文件`, 'error');
+        continue;
+      }
+      if (file.size > maxMb * 1024 * 1024) {
+        toast(`${file.name} 超过 ${maxMb}MB 限制`, 'error');
+        continue;
+      }
+
+      const previewUrl = URL.createObjectURL(file);
+      const localKey = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      setNotifImages((prev) => [
+        ...prev,
+        {
+          key: localKey,
+          url: previewUrl,
+          original_name: file.name,
+          mime_type: file.type,
+          size_bytes: file.size,
+          uploading: true,
+          progress: 0,
+          isNew: true,
+        },
+      ]);
+
+      try {
+        const presign = await api.uploads.presign({
+          filename: file.name,
+          content_type: file.type,
+          size_bytes: file.size,
+          media_type: 'image',
+          purpose: 'notification',
+        });
+        await uploadFileToOss(
+          presign.upload_url,
+          presign.method,
+          presign.headers,
+          file,
+          (pct) => {
+            setNotifImages((prev) =>
+              prev.map((it) => (it.key === localKey ? { ...it, progress: pct } : it)),
+            );
+          },
+        );
+        setNotifImages((prev) =>
+          prev.map((it) =>
+            it.key === localKey
+              ? {
+                  ...it,
+                  uploading: false,
+                  object_key: presign.object_key,
+                  mime_type: presign.mime_type || it.mime_type,
+                  progress: 100,
+                }
+              : it,
+          ),
+        );
+      } catch (err) {
+        const message = getErrorMessage(err, '上传失败，请重试');
+        setNotifImages((prev) =>
+          prev.map((it) => (it.key === localKey ? { ...it, uploading: false, error: message } : it)),
+        );
+      }
+    }
+  };
+
+  // ---------- Markdown 工具栏 ----------
+  const applyPair = (left: string, right: string, placeholder: string) => {
+    const el = contentTextareaRef.current;
+    if (!el) return;
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    const selected = notifForm.content.slice(start, end) || placeholder;
+    const next = `${notifForm.content.slice(0, start)}${left}${selected}${right}${notifForm.content.slice(end)}`;
+    setNotifForm((f) => ({ ...f, content: next }));
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(start + left.length, start + left.length + selected.length);
+    });
+  };
+
+  const applyLinePrefix = (prefix: string) => {
+    const el = contentTextareaRef.current;
+    if (!el) return;
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    const lineStart = notifForm.content.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+    const block = notifForm.content.slice(lineStart, end);
+    const lines = block.split('\n').map((l) => (l.startsWith(prefix) ? l : prefix + l));
+    const nextBlock = lines.join('\n');
+    const next = notifForm.content.slice(0, lineStart) + nextBlock + notifForm.content.slice(end);
+    setNotifForm((f) => ({ ...f, content: next }));
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(lineStart, lineStart + nextBlock.length);
+    });
+  };
+
+  const applyCodeBlock = () => {
+    const el = contentTextareaRef.current;
+    if (!el) return;
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    const selected = notifForm.content.slice(start, end) || '代码内容';
+    const insert = `\n\`\`\`\n${selected}\n\`\`\`\n`;
+    const next = notifForm.content.slice(0, start) + insert + notifForm.content.slice(end);
+    setNotifForm((f) => ({ ...f, content: next }));
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(start + insert.length, start + insert.length);
+    });
+  };
+
+  const notifToolbar = [
+    { icon: Heading2, title: '标题（## ）', action: () => applyLinePrefix('## ') },
+    { icon: Bold, title: '加粗', action: () => applyPair('**', '**', '加粗文字') },
+    { icon: Italic, title: '斜体', action: () => applyPair('*', '*', '斜体文字') },
+    { icon: Strikethrough, title: '删除线', action: () => applyPair('~~', '~~', '删除文字') },
+    { icon: Quote, title: '引用', action: () => applyLinePrefix('> ') },
+    { icon: List, title: '无序列表', action: () => applyLinePrefix('- ') },
+    { icon: ListOrdered, title: '有序列表', action: () => applyLinePrefix('1. ') },
+    { icon: Code, title: '行内代码', action: () => applyPair('`', '`', 'code') },
+    { icon: Code2, title: '代码块', action: applyCodeBlock },
+    { icon: LinkIcon, title: '链接', action: () => applyPair('[', '](https://)', '链接文字') },
+    { icon: ImageIcon, title: '图片', action: () => applyPair('![', '](https://)', '图片描述') },
+  ];
 
   const submitNotif = async () => {
     const title = notifForm.title.trim();
@@ -353,9 +634,43 @@ export function AdminPage() {
       setNotifFormError('正文最多 2000 个字符');
       return;
     }
+
+    const startIso = toIsoFromLocal(notifForm.start_at);
+    const endIso = toIsoFromLocal(notifForm.end_at);
+    if (startIso && endIso && new Date(endIso).getTime() <= new Date(startIso).getTime()) {
+      setNotifFormError('结束时间必须晚于开启时间');
+      return;
+    }
+    if (notifImages.some((it) => it.uploading)) {
+      setNotifFormError('图片还在上传中，请稍候再提交');
+      return;
+    }
+    const failed = notifImages.find((it) => it.error);
+    if (failed) {
+      setNotifFormError('存在上传失败的图片，请移除后再提交');
+      return;
+    }
+
+    const imagesPayload = notifImages
+      .filter((it) => it.object_key)
+      .map((it) => ({
+        object_key: it.object_key as string,
+        original_name: it.original_name,
+        mime_type: it.mime_type,
+        size_bytes: it.size_bytes,
+      }));
+
     setNotifSaving(true);
     try {
-      const payload = { title, content, level: notifForm.level, is_active: notifForm.is_active };
+      const payload = {
+        title,
+        content,
+        level: notifForm.level,
+        is_active: notifForm.is_active,
+        start_at: startIso,
+        end_at: endIso,
+        images: imagesPayload,
+      };
       if (notifModal?.mode === 'edit') {
         await api.admin.updateNotification(notifModal.notification.id, payload);
         toast('通知已更新');
@@ -363,6 +678,8 @@ export function AdminPage() {
         await api.admin.createNotification(payload);
         toast('通知已发布');
       }
+      revokeNotifImageUrls(notifImages);
+      setNotifImages([]);
       setNotifModal(null);
       await refreshNotifications();
     } catch (err) {
@@ -1083,11 +1400,12 @@ export function AdminPage() {
               </div>
 
               <div className="admin-table-wrap">
-                <table className="admin-table">
+                <table className="admin-table admin-table--notif">
                   <thead>
                     <tr>
                       <th>标题</th>
                       <th>级别</th>
+                      <th>时间段</th>
                       <th>状态</th>
                       <th>已读人数</th>
                       <th>更新时间</th>
@@ -1097,71 +1415,80 @@ export function AdminPage() {
                   <tbody>
                     {notificationsLoading ? (
                       <tr>
-                        <td colSpan={6} className="admin-table-empty">加载中…</td>
+                        <td colSpan={7} className="admin-table-empty">加载中…</td>
                       </tr>
                     ) : !notifications || notifications.items.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="admin-table-empty">暂无匹配的通知</td>
+                        <td colSpan={7} className="admin-table-empty">暂无匹配的通知</td>
                       </tr>
                     ) : (
-                      notifications.items.map((n) => (
-                        <tr key={n.id} className={cx(!n.is_active && 'row-deleted')}>
-                          <td>
-                            <span className="admin-cell-title">{n.title}</span>
-                            {n.content && (
-                              <span className="admin-cell-excerpt">{excerptOf(n.content, 60)}</span>
-                            )}
-                          </td>
-                          <td>
-                            {n.level === 'success' ? (
-                              <span className="badge-level-success">喜报</span>
-                            ) : n.level === 'warning' ? (
-                              <span className="badge-level-warning">重要提醒</span>
-                            ) : (
-                              <span className="badge-level-info">通知</span>
-                            )}
-                          </td>
-                          <td>
-                            {n.is_active ? (
-                              <span className="badge-active">启用中</span>
-                            ) : (
-                              <span className="badge-inactive">已停用</span>
-                            )}
-                          </td>
-                          <td className="admin-cell-num">{formatCount(n.read_count)}</td>
-                          <td className="admin-cell-muted" title={formatDate(n.updated_at)}>
-                            {formatRelativeTime(n.updated_at)}
-                          </td>
-                          <td>
-                            <div className="admin-row-actions">
-                              <button
-                                type="button"
-                                className="admin-action admin-action-safe"
-                                onClick={() => openEditNotif(n)}
-                              >
-                                <Pencil size={15} />
-                                编辑
-                              </button>
-                              <button
-                                type="button"
-                                className="admin-action admin-action-safe"
-                                onClick={() => handleToggleNotif(n)}
-                              >
-                                {n.is_active ? <PowerOff size={15} /> : <Power size={15} />}
-                                {n.is_active ? '停用' : '启用'}
-                              </button>
-                              <button
-                                type="button"
-                                className="admin-action admin-action-danger"
-                                onClick={() => setConfirm({ kind: 'notification-delete', notification: n })}
-                              >
-                                <Trash2 size={15} />
-                                删除
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))
+                      notifications.items.map((n) => {
+                        const statusMeta = NOTIF_STATUS_META[n.effective_status] ?? NOTIF_STATUS_META.inactive;
+                        const summary = markdownToPlainText(n.content);
+                        const summaryText = summary.length > 60 ? `${summary.slice(0, 60)}…` : summary;
+                        return (
+                          <tr key={n.id} className={cx(!n.is_active && 'row-deleted')}>
+                            <td>
+                              <span className="admin-cell-title">{n.title}</span>
+                              {summaryText && (
+                                <span className="admin-cell-excerpt">{summaryText}</span>
+                              )}
+                            </td>
+                            <td>
+                              {n.level === 'success' ? (
+                                <span className="badge-level-success">喜报</span>
+                              ) : n.level === 'warning' ? (
+                                <span className="badge-level-warning">重要提醒</span>
+                              ) : (
+                                <span className="badge-level-info">通知</span>
+                              )}
+                            </td>
+                            <td className="admin-cell-notif-time">
+                              <span className="notif-time-line">
+                                {n.start_at ? formatDateTimeLocal(n.start_at) : '立即生效'}
+                              </span>
+                              <span className="notif-time-line">
+                                {n.end_at ? formatDateTimeLocal(n.end_at) : '不自动结束'}
+                              </span>
+                            </td>
+                            <td>
+                              <span className={statusMeta.cls}>{statusMeta.label}</span>
+                            </td>
+                            <td className="admin-cell-num">{formatCount(n.read_count)}</td>
+                            <td className="admin-cell-muted" title={formatDate(n.updated_at)}>
+                              {formatRelativeTime(n.updated_at)}
+                            </td>
+                            <td>
+                              <div className="admin-row-actions">
+                                <button
+                                  type="button"
+                                  className="admin-action admin-action-safe"
+                                  onClick={() => openEditNotif(n)}
+                                >
+                                  <Pencil size={15} />
+                                  编辑
+                                </button>
+                                <button
+                                  type="button"
+                                  className="admin-action admin-action-safe"
+                                  onClick={() => handleToggleNotif(n)}
+                                >
+                                  {n.is_active ? <PowerOff size={15} /> : <Power size={15} />}
+                                  {n.is_active ? '停用' : '启用'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="admin-action admin-action-danger"
+                                  onClick={() => setConfirm({ kind: 'notification-delete', notification: n })}
+                                >
+                                  <Trash2 size={15} />
+                                  删除
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -1180,7 +1507,12 @@ export function AdminPage() {
             if (event.target === event.currentTarget && !notifSaving) closeNotifModal();
           }}
         >
-          <div className="edit-dialog" role="dialog" aria-modal="true" aria-labelledby="notif-modal-title">
+          <div
+            className="edit-dialog edit-dialog--notif"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="notif-modal-title"
+          >
             <div className="edit-dialog-head">
               <h3 id="notif-modal-title">{notifModal.mode === 'edit' ? '编辑通知' : '新建通知'}</h3>
               <p>发布后将对站内游客与登录用户展示。</p>
@@ -1207,51 +1539,228 @@ export function AdminPage() {
               </div>
 
               <div className="field">
-                <label htmlFor="notif-content">正文</label>
-                <textarea
-                  id="notif-content"
-                  className="text-input"
-                  rows={5}
-                  value={notifForm.content}
-                  onChange={(event) => setNotifForm((f) => ({ ...f, content: event.target.value }))}
-                  maxLength={2000}
-                  placeholder="请输入通知正文"
-                  required
-                />
+                <label>生效时间段</label>
+                <div className="notif-time-row">
+                  <div className="notif-time-input">
+                    <label htmlFor="notif-start">开启时间</label>
+                    <div className="notif-time-input-wrap">
+                      <input
+                        id="notif-start"
+                        type="datetime-local"
+                        value={notifForm.start_at}
+                        onChange={(event) =>
+                          setNotifForm((f) => ({ ...f, start_at: event.target.value }))
+                        }
+                      />
+                      {notifForm.start_at && (
+                        <button
+                          type="button"
+                          className="notif-time-clear"
+                          aria-label="清空开启时间"
+                          onClick={() => setNotifForm((f) => ({ ...f, start_at: '' }))}
+                        >
+                          <X size={13} />
+                        </button>
+                      )}
+                    </div>
+                    <span className="field-hint notif-time-hint">留空 = 立即生效</span>
+                  </div>
+                  <div className="notif-time-input">
+                    <label htmlFor="notif-end">结束时间</label>
+                    <div className="notif-time-input-wrap">
+                      <input
+                        id="notif-end"
+                        type="datetime-local"
+                        value={notifForm.end_at}
+                        onChange={(event) =>
+                          setNotifForm((f) => ({ ...f, end_at: event.target.value }))
+                        }
+                      />
+                      {notifForm.end_at && (
+                        <button
+                          type="button"
+                          className="notif-time-clear"
+                          aria-label="清空结束时间"
+                          onClick={() => setNotifForm((f) => ({ ...f, end_at: '' }))}
+                        >
+                          <X size={13} />
+                        </button>
+                      )}
+                    </div>
+                    <span className="field-hint notif-time-hint">留空 = 不自动结束</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="field">
+                <div className="notif-md-head">
+                  <label htmlFor="notif-content">正文（Markdown）</label>
+                  <div className="notif-md-tabs" role="tablist">
+                    <button
+                      type="button"
+                      className={cx('notif-md-tab', notifPreviewTab === 'edit' && 'active')}
+                      onClick={() => setNotifPreviewTab('edit')}
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
+                      className={cx('notif-md-tab', notifPreviewTab === 'preview' && 'active')}
+                      onClick={() => setNotifPreviewTab('preview')}
+                    >
+                      预览
+                    </button>
+                  </div>
+                </div>
+
+                <div className="notif-md-editor">
+                  <div
+                    className={cx(
+                      'notif-md-pane notif-md-pane--edit',
+                      notifPreviewTab === 'edit' && 'is-active',
+                    )}
+                  >
+                    <div className="notif-md-toolbar">
+                      {notifToolbar.map((item) => (
+                        <button
+                          key={item.title}
+                          type="button"
+                          className="notif-md-tool-btn"
+                          title={item.title}
+                          aria-label={item.title}
+                          onClick={item.action}
+                        >
+                          <item.icon size={15} />
+                        </button>
+                      ))}
+                    </div>
+                    <textarea
+                      id="notif-content"
+                      ref={contentTextareaRef}
+                      className="text-input notif-md-textarea"
+                      rows={8}
+                      value={notifForm.content}
+                      onChange={(event) =>
+                        setNotifForm((f) => ({ ...f, content: event.target.value }))
+                      }
+                      maxLength={2000}
+                      placeholder="支持标题、加粗、斜体、引用、列表、代码、链接、图片等 Markdown 语法"
+                      required
+                    />
+                  </div>
+                  <div
+                    className={cx(
+                      'notif-md-pane notif-md-pane--preview',
+                      notifPreviewTab === 'preview' && 'is-active',
+                    )}
+                  >
+                    <div className="notif-md-preview">
+                      {notifForm.content.trim() ? (
+                        <MarkdownView content={notifForm.content} className="notif-markdown" />
+                      ) : (
+                        <span className="notif-md-preview-empty">预览将在这里显示</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
                 <span className="field-hint">{notifForm.content.trim().length} / 2000</span>
               </div>
 
               <div className="field">
-                <label htmlFor="notif-level">级别</label>
-                <select
-                  id="notif-level"
-                  className="admin-select"
-                  value={notifForm.level}
-                  onChange={(event) =>
-                    setNotifForm((f) => ({ ...f, level: event.target.value as NotificationLevel }))
-                  }
-                >
-                  {NOTIF_LEVEL_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
+                <div className="notif-images-head">
+                  <label>配图（最多 {MAX_NOTIF_IMAGES} 张）</label>
+                  <span className="notif-images-count">
+                    {notifImages.length} / {MAX_NOTIF_IMAGES}
+                  </span>
+                </div>
+                {notifConfigError && (
+                  <div className="notif-images-config-error" role="alert">
+                    {notifConfigError}
+                  </div>
+                )}
+                {!notifUploadConfig?.enabled && !notifConfigError && (
+                  <div className="notif-images-config-error" role="alert">
+                    图片上传服务尚未配置，暂时无法上传图片
+                  </div>
+                )}
+                <div className="notif-images-grid-upload">
+                  {notifImages.map((img) => (
+                    <div key={img.key} className="notif-image-upload-item">
+                      <img
+                        src={img.url}
+                        alt={img.original_name || '通知图片'}
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                      />
+                      {img.uploading && (
+                        <div className="notif-image-progress">
+                          <span>{img.progress ?? 0}%</span>
+                        </div>
+                      )}
+                      {img.error && <div className="notif-image-error-bar">{img.error}</div>}
+                      <button
+                        type="button"
+                        className="notif-image-remove"
+                        aria-label="删除图片"
+                        onClick={() => removeNotifImage(img.key)}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
                   ))}
-                </select>
+                  <button
+                    type="button"
+                    className="notif-image-add"
+                    disabled={!notifUploadConfig?.enabled || notifImages.length >= MAX_NOTIF_IMAGES}
+                    onClick={() => notifFileInputRef.current?.click()}
+                  >
+                    <Plus size={18} />
+                    添加图片
+                  </button>
+                </div>
+                <input
+                  ref={notifFileInputRef}
+                  type="file"
+                  accept={NOTIF_IMAGE_ACCEPT}
+                  multiple
+                  hidden
+                  onChange={(event) => void handleNotifFiles(event.target.files)}
+                />
               </div>
 
-              <div className="field switch-row">
-                <label htmlFor="notif-active">启用通知</label>
-                <span className="switch">
-                  <input
-                    id="notif-active"
-                    type="checkbox"
-                    checked={notifForm.is_active}
+              <div className="notif-meta-row">
+                <div className="field">
+                  <label htmlFor="notif-level">级别</label>
+                  <select
+                    id="notif-level"
+                    className="admin-select"
+                    value={notifForm.level}
                     onChange={(event) =>
-                      setNotifForm((f) => ({ ...f, is_active: event.target.checked }))
+                      setNotifForm((f) => ({ ...f, level: event.target.value as NotificationLevel }))
                     }
-                  />
-                  <span className="switch-track" aria-hidden="true" />
-                </span>
+                  >
+                    {NOTIF_LEVEL_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field switch-row">
+                  <label htmlFor="notif-active">启用通知</label>
+                  <span className="switch">
+                    <input
+                      id="notif-active"
+                      type="checkbox"
+                      checked={notifForm.is_active}
+                      onChange={(event) =>
+                        setNotifForm((f) => ({ ...f, is_active: event.target.checked }))
+                      }
+                    />
+                    <span className="switch-track" aria-hidden="true" />
+                  </span>
+                </div>
               </div>
 
               {notifFormError && (

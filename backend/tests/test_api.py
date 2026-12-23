@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1557,3 +1557,501 @@ def test_notification_toggle_visibility_and_cascade_cleanup(client: TestClient):
             )
         )
         assert remaining == 0
+
+
+# --------------------------------------------------------------------------- #
+# E. 通知时间窗口 / 有效状态 / 图片上传与 OSS 清理 / 旧数据兼容
+# --------------------------------------------------------------------------- #
+
+
+def _iso(dt: datetime) -> str:
+    return dt.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _notif_key(admin_id: int, digest: str) -> str:
+    return f"notifications/{admin_id}/2026/01/{digest}.jpg"
+
+
+def test_notification_time_window_visibility(client: TestClient):
+    login_admin(client)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    def create(title: str, start: datetime | None, end: datetime | None):
+        payload: dict[str, object] = {"title": title, "content": "正文内容", "level": "info"}
+        if start is not None:
+            payload["start_at"] = _iso(start)
+        if end is not None:
+            payload["end_at"] = _iso(end)
+        return client.post("/api/admin/notifications", json=payload).json()["notification"]
+
+    n_no_window = create("无起止", None, None)
+    n_future_start = create("未开始", now + timedelta(hours=1), None)
+    n_active = create("进行中", now - timedelta(hours=1), now + timedelta(hours=1))
+    n_past_end = create("已结束", None, now - timedelta(hours=1))
+    n_only_end = create("仅结束未来", None, now + timedelta(hours=1))
+    n_only_start = create("仅开始过去", now - timedelta(hours=1), None)
+    n_end_boundary = create("结束临界", None, now - timedelta(seconds=1))
+    n_start_boundary = create("开始临界", now - timedelta(seconds=1), None)
+
+    # 游客：仅展示中（start 空或 <= now，end 空或 > now）
+    client.post("/api/auth/logout")
+    guest = client.get("/api/notifications/unread").json()
+    guest_ids = {item["id"] for item in guest["items"]}
+    assert guest_ids == {
+        n_no_window["id"],
+        n_active["id"],
+        n_only_end["id"],
+        n_only_start["id"],
+        n_start_boundary["id"],
+    }
+    assert n_future_start["id"] not in guest_ids
+    assert n_past_end["id"] not in guest_ids
+    assert n_end_boundary["id"] not in guest_ids
+
+    # 登录用户：同样的窗口规则
+    register_and_verify(client, "窗口读者", "window-reader@example.com")
+    member = client.get("/api/notifications/unread").json()
+    member_ids = {item["id"] for item in member["items"]}
+    assert member_ids == guest_ids
+
+
+def test_notification_window_and_time_validation(client: TestClient):
+    login_admin(client)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    start = now - timedelta(hours=1)
+    end = now + timedelta(hours=1)
+
+    # end == start -> 422
+    eq = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "时间相等",
+            "content": "正文内容",
+            "level": "info",
+            "start_at": _iso(now),
+            "end_at": _iso(now),
+        },
+    )
+    assert eq.status_code == 422
+
+    # end < start -> 422
+    earlier = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "结束早于开始",
+            "content": "正文内容",
+            "level": "info",
+            "start_at": _iso(end),
+            "end_at": _iso(start),
+        },
+    )
+    assert earlier.status_code == 422
+
+    # 非法时间字符串 -> 422
+    bad_time = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "坏时间",
+            "content": "正文内容",
+            "level": "info",
+            "start_at": "not-a-datetime",
+        },
+    )
+    assert bad_time.status_code == 422
+
+    # 创建一条带窗口的通知
+    created = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "窗口通知",
+            "content": "正文内容",
+            "level": "info",
+            "start_at": _iso(start),
+            "end_at": _iso(end),
+        },
+    )
+    assert created.status_code == 201
+    n = created.json()["notification"]
+    assert n["start_at"] is not None and n["end_at"] is not None
+
+    # PATCH 只改 end_at 使其早于已有 start_at -> 422，库中数据未被改
+    conflict = client.patch(
+        f"/api/admin/notifications/{n['id']}",
+        json={"end_at": _iso(now - timedelta(hours=2))},
+    )
+    assert conflict.status_code == 422
+    after = client.get(f"/api/admin/notifications/{n['id']}").json()["notification"]
+    assert after["start_at"] == n["start_at"]
+    assert after["end_at"] == n["end_at"]
+
+    # PATCH 只改 start，end 不受影响
+    move_start = client.patch(
+        f"/api/admin/notifications/{n['id']}",
+        json={"start_at": _iso(now - timedelta(minutes=30))},
+    )
+    assert move_start.status_code == 200
+    moved = move_start.json()["notification"]
+    assert moved["end_at"] == n["end_at"]
+
+    # PATCH 显式 null 清空时间 -> 返回 null，unread 重新可见
+    cleared = client.patch(
+        f"/api/admin/notifications/{n['id']}",
+        json={"start_at": None, "end_at": None},
+    )
+    assert cleared.status_code == 200
+    c = cleared.json()["notification"]
+    assert c["start_at"] is None and c["end_at"] is None
+    client.post("/api/auth/logout")
+    guest = client.get("/api/notifications/unread").json()
+    assert n["id"] in {item["id"] for item in guest["items"]}
+
+
+def test_notification_effective_status(client: TestClient):
+    login_admin(client)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    n_active = client.post(
+        "/api/admin/notifications",
+        json={"title": "展示中", "content": "正文内容", "level": "info"},
+    ).json()["notification"]
+    n_scheduled = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "未开始",
+            "content": "正文内容",
+            "level": "info",
+            "start_at": _iso(now + timedelta(hours=1)),
+        },
+    ).json()["notification"]
+    n_ended = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "已结束",
+            "content": "正文内容",
+            "level": "info",
+            "end_at": _iso(now - timedelta(hours=1)),
+        },
+    ).json()["notification"]
+    n_inactive = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "已停用",
+            "content": "正文内容",
+            "level": "info",
+            "is_active": False,
+            "end_at": _iso(now - timedelta(hours=1)),
+        },
+    ).json()["notification"]
+
+    listing = {item["id"]: item for item in client.get("/api/admin/notifications").json()["items"]}
+    assert listing[n_active["id"]]["effective_status"] == "active"
+    assert listing[n_scheduled["id"]]["effective_status"] == "scheduled"
+    assert listing[n_ended["id"]]["effective_status"] == "ended"
+    # 停用优先于时间窗口：即使时间已过，状态仍为 inactive
+    assert listing[n_inactive["id"]]["effective_status"] == "inactive"
+
+    detail = client.get(f"/api/admin/notifications/{n_scheduled['id']}").json()["notification"]
+    assert detail["effective_status"] == "scheduled"
+
+
+def test_notification_images_validation_and_serialization(
+    client: TestClient, fake_oss: dict, monkeypatch: pytest.MonkeyPatch
+):
+    admin_id = login_admin(client)["id"]
+    key_a = _notif_key(admin_id, "a" * 32)
+    key_b = _notif_key(admin_id, "b" * 32).replace(".jpg", ".png")
+    other_key = _notif_key(admin_id + 1, "c" * 32)
+
+    monkeypatch.setattr(
+        "app.oss_storage.signed_get_url", lambda key: f"https://oss.example/{key}"
+    )
+
+    # 非本人 key -> 403
+    stolen = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "盗用图片",
+            "content": "正文内容",
+            "level": "info",
+            "images": [{"object_key": other_key, "original_name": "x.jpg"}],
+        },
+    )
+    assert stolen.status_code == 403
+
+    # 非 notifications 前缀 -> 422
+    bad_prefix = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "前缀错",
+            "content": "正文内容",
+            "level": "info",
+            "images": [{"object_key": f"posts/{admin_id}/2026/01/{'d' * 32}.jpg"}],
+        },
+    )
+    assert bad_prefix.status_code == 422
+
+    # 非图片扩展名 -> 422
+    bad_ext = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "扩展名错",
+            "content": "正文内容",
+            "level": "info",
+            "images": [{"object_key": f"notifications/{admin_id}/2026/01/{'e' * 32}.pdf"}],
+        },
+    )
+    assert bad_ext.status_code == 422
+
+    # 重复 object_key -> 422
+    dup = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "重复图",
+            "content": "正文内容",
+            "level": "info",
+            "images": [{"object_key": key_a}, {"object_key": key_a}],
+        },
+    )
+    assert dup.status_code == 422
+
+    # 超过 9 张 -> 422
+    many = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "图太多",
+            "content": "正文内容",
+            "level": "info",
+            "images": [
+                _notif_key(admin_id, f"{i:032x}") for i in range(10)
+            ],
+        },
+    )
+    assert many.status_code == 422
+
+    # head_object 返回 None -> 400
+    missing = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "未上传",
+            "content": "正文内容",
+            "level": "info",
+            "images": [{"object_key": key_a, "original_name": "a.jpg"}],
+        },
+    )
+    assert missing.status_code == 400
+
+    fake_oss["heads"][key_a] = {"size": 1234, "content_type": "image/jpeg"}
+    fake_oss["heads"][key_b] = {"size": 2048, "content_type": "image/png"}
+    created = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "带图公告",
+            "content": "正文内容",
+            "level": "info",
+            "images": [
+                {"object_key": key_a, "original_name": "a.jpg", "size_bytes": 1234},
+                {"object_key": key_b, "original_name": "b.png", "size_bytes": 2048},
+            ],
+        },
+    )
+    assert created.status_code == 201, created.text
+    n = created.json()["notification"]
+    assert len(n["images"]) == 2
+    admin_img = {img["object_key"]: img for img in n["images"]}
+    assert admin_img[key_a]["url"] == f"https://oss.example/{key_a}"
+    assert admin_img[key_a]["original_name"] == "a.jpg"
+    assert admin_img[key_a]["mime_type"] == "image/jpeg"
+    assert admin_img[key_b]["mime_type"] == "image/png"
+
+    # 用户端：仅 url + original_name，过滤空 url
+    client.post("/api/auth/logout")
+    guest = client.get("/api/notifications/unread").json()
+    user_item = next(item for item in guest["items"] if item["id"] == n["id"])
+    assert len(user_item["images"]) == 2
+    for img in user_item["images"]:
+        assert set(img.keys()) == {"url", "original_name"}
+        assert img["url"].startswith("https://oss.example/")
+
+
+def test_notification_images_require_oss_enabled(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    admin_id = login_admin(client)["id"]
+    # 未带图片 -> 201
+    ok = client.post(
+        "/api/admin/notifications",
+        json={"title": "无图公告", "content": "正文内容", "level": "info"},
+    )
+    assert ok.status_code == 201
+
+    # 模拟 OSS 未配置：带图片 -> 503
+    monkeypatch.setattr("app.oss_storage.is_enabled", lambda: False)
+    key = _notif_key(admin_id, "1" * 32)
+    disabled = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "图片公告",
+            "content": "正文内容",
+            "level": "info",
+            "images": [{"object_key": key}],
+        },
+    )
+    assert disabled.status_code == 503
+
+
+def test_notification_images_patch_remove_and_delete_cleanup(
+    client: TestClient, fake_oss: dict
+):
+    admin_id = login_admin(client)["id"]
+    key_a = _notif_key(admin_id, "a" * 32)
+    key_b = _notif_key(admin_id, "b" * 32).replace(".jpg", ".png")
+    key_c = _notif_key(admin_id, "c" * 32)
+    fake_oss["heads"][key_a] = {"size": 100, "content_type": "image/jpeg"}
+    fake_oss["heads"][key_b] = {"size": 200, "content_type": "image/png"}
+    fake_oss["heads"][key_c] = {"size": 300, "content_type": "image/jpeg"}
+
+    n = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "图集公告",
+            "content": "正文内容",
+            "level": "info",
+            "images": [{"object_key": key_a}, {"object_key": key_b}],
+        },
+    ).json()["notification"]
+
+    # PATCH 保留 A、移除 B：仅删除 B
+    patched = client.patch(
+        f"/api/admin/notifications/{n['id']}",
+        json={"images": [{"object_key": key_a}]},
+    )
+    assert patched.status_code == 200
+    assert fake_oss["deleted"] == [key_b]
+    body = patched.json()["notification"]
+    assert [img["object_key"] for img in body["images"]] == [key_a]
+
+    # 新增 C：校验通过，不影响已删除记录
+    patched2 = client.patch(
+        f"/api/admin/notifications/{n['id']}",
+        json={"images": [{"object_key": key_a}, {"object_key": key_c}]},
+    )
+    assert patched2.status_code == 200
+    assert set(fake_oss["deleted"]) == {key_b}
+
+    # images: [] 清空并清理全部旧 OSS
+    cleared = client.patch(
+        f"/api/admin/notifications/{n['id']}",
+        json={"images": []},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["notification"]["images"] == []
+    assert set(fake_oss["deleted"]) == {key_a, key_b, key_c}
+
+    # DELETE 通知：逐张删除 OSS 对象，之后详情 404
+    n2 = client.post(
+        "/api/admin/notifications",
+        json={
+            "title": "待删公告",
+            "content": "正文内容",
+            "level": "info",
+            "images": [{"object_key": key_a}, {"object_key": key_b}],
+        },
+    ).json()["notification"]
+    assert client.delete(f"/api/admin/notifications/{n2['id']}").status_code == 200
+    assert {key_a, key_b} <= set(fake_oss["deleted"])
+    assert client.get(f"/api/admin/notifications/{n2['id']}").status_code == 404
+
+
+def test_notification_legacy_data_compatibility(client: TestClient):
+    login_admin(client)
+    with app.state.testing_session() as db:
+        legacy = Notification(
+            title="旧版公告",
+            content="这是一段纯文本旧正文，没有 Markdown 标记。",
+            level="info",
+            is_active=True,
+            images=None,
+            start_at=None,
+            end_at=None,
+        )
+        db.add(legacy)
+        db.commit()
+        legacy_id = legacy.id
+        str_images = Notification(
+            title="字符串图片旧数据",
+            content="旧正文",
+            level="info",
+            is_active=True,
+            images=[_notif_key(1, "f" * 32)],
+        )
+        db.add(str_images)
+        db.commit()
+        str_id = str_images.id
+
+    detail = client.get(f"/api/admin/notifications/{legacy_id}").json()["notification"]
+    assert detail["images"] == []
+    assert detail["start_at"] is None and detail["end_at"] is None
+    assert detail["effective_status"] == "active"
+    assert detail["content"] == "这是一段纯文本旧正文，没有 Markdown 标记。"
+
+    client.post("/api/auth/logout")
+    guest = client.get("/api/notifications/unread").json()
+    legacy_item = next(item for item in guest["items"] if item["id"] == legacy_id)
+    assert legacy_item["content"] == "这是一段纯文本旧正文，没有 Markdown 标记。"
+    assert legacy_item["images"] == []
+
+    # 字符串元素兼容：管理端把字符串当作 object_key
+    client.post("/api/auth/logout")
+    login_admin(client)
+    admin_detail = client.get(f"/api/admin/notifications/{str_id}").json()["notification"]
+    assert admin_detail["images"][0]["object_key"].endswith(".jpg")
+
+
+def test_upload_presign_purpose_notification(client: TestClient, fake_oss: dict):
+    register_and_verify(client, "通知上传者", "notif-upload@example.com")
+    uid = client.get("/api/auth/me").json()["user"]["id"]
+
+    resp = client.post(
+        "/api/uploads/presign",
+        json={
+            "filename": "n.png",
+            "content_type": "image/png",
+            "size_bytes": 10,
+            "media_type": "image",
+            "purpose": "notification",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    key = data["object_key"]
+    assert key.startswith(f"notifications/{uid}/") and key.endswith(".png")
+    assert data["purpose"] == "notification"
+
+    # 通知用途不允许视频 -> 422
+    bad_video = client.post(
+        "/api/uploads/presign",
+        json={
+            "filename": "v.mp4",
+            "content_type": "video/mp4",
+            "size_bytes": 10,
+            "media_type": "video",
+            "purpose": "notification",
+        },
+    )
+    assert bad_video.status_code == 422
+
+    # 未知用途 -> 422
+    unknown = client.post(
+        "/api/uploads/presign",
+        json={
+            "filename": "x.png",
+            "content_type": "image/png",
+            "size_bytes": 10,
+            "media_type": "image",
+            "purpose": "avatar",
+        },
+    )
+    assert unknown.status_code == 422
+
+    config = client.get("/api/uploads/config").json()
+    assert config["max_notification_images"] == 9

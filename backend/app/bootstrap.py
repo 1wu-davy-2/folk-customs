@@ -92,6 +92,18 @@ def run_migrations() -> None:
                 inspector, "comments", "deleted_by",
                 "deleted_by INTEGER NULL",
             ),
+            _ensure_column(
+                inspector, "notifications", "start_at",
+                "start_at DATETIME NULL",
+            ),
+            _ensure_column(
+                inspector, "notifications", "end_at",
+                "end_at DATETIME NULL",
+            ),
+            _ensure_column(
+                inspector, "notifications", "images",
+                "images JSON NULL",
+            ),
         ]
         if stmt
     ]

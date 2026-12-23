@@ -1,9 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  Info,
+  X,
+} from 'lucide-react';
 import { api } from '../api';
 import { useAuth } from '../context/AuthContext';
 import { cx } from '../utils';
-import type { NotificationLevel, UserNotification } from '../types';
+import { MarkdownView } from './MarkdownView';
+import type { NotificationImage, NotificationLevel, UserNotification } from '../types';
 
 const READ_STORAGE_KEY = 'guatian_notification_reads';
 
@@ -46,6 +55,7 @@ export function NotificationPopup() {
   const { user, loading } = useAuth();
   const [queue, setQueue] = useState<UserNotification[]>([]);
   const [index, setIndex] = useState(0);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
 
   useEffect(() => {
     if (loading) return;
@@ -95,11 +105,24 @@ export function NotificationPopup() {
 
   const current = queue[index];
 
-  // Esc 关闭 + 锁定背景滚动
+  // 切换到下一条通知时关闭灯箱
+  useEffect(() => {
+    setLightboxIndex(null);
+  }, [current?.id]);
+
+  const images: NotificationImage[] = (current?.images ?? []).filter((img) => img && img.url);
+
+  // Esc 关闭：灯箱打开时优先关灯箱，避免误把通知标记为已读
   useEffect(() => {
     if (!current) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') void handleClose(current);
+      if (event.key === 'Escape') {
+        if (lightboxIndex !== null) {
+          setLightboxIndex(null);
+          return;
+        }
+        void handleClose(current);
+      }
     };
     document.addEventListener('keydown', onKeyDown);
     const previousOverflow = document.body.style.overflow;
@@ -108,12 +131,18 @@ export function NotificationPopup() {
       document.removeEventListener('keydown', onKeyDown);
       document.body.style.overflow = previousOverflow;
     };
-  }, [current, handleClose]);
+  }, [current, handleClose, lightboxIndex]);
 
   if (!current) return null;
 
   const meta = LEVEL_META[current.level] ?? LEVEL_META.info;
   const Icon = meta.icon;
+  const lightboxImage = lightboxIndex !== null ? images[lightboxIndex] : undefined;
+
+  const goPrev = () =>
+    setLightboxIndex((v) => (v === null || images.length === 0 ? v : (v - 1 + images.length) % images.length));
+  const goNext = () =>
+    setLightboxIndex((v) => (v === null || images.length === 0 ? v : (v + 1) % images.length));
 
   return (
     <div
@@ -153,7 +182,31 @@ export function NotificationPopup() {
         <h2 id="notif-title" className="notif-title">
           {current.title}
         </h2>
-        <p className="notif-body">{current.content}</p>
+
+        <div className="notif-body notif-markdown-scroll">
+          <MarkdownView content={current.content} className="notif-markdown" />
+        </div>
+
+        {images.length > 0 && (
+          <div className={cx('notif-images-grid', images.length === 1 && 'notif-images-grid--single')}>
+            {images.map((img, i) => (
+              <button
+                key={`${img.object_key || img.url}-${i}`}
+                type="button"
+                className="notif-image-thumb"
+                aria-label={`查看图片 ${i + 1}`}
+                onClick={() => setLightboxIndex(i)}
+              >
+                <img
+                  src={img.url}
+                  alt={img.original_name || '通知图片'}
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
+                />
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="notif-actions">
           <button
@@ -165,6 +218,65 @@ export function NotificationPopup() {
           </button>
         </div>
       </div>
+
+      {lightboxImage && lightboxIndex !== null && (
+        <div
+          className="notif-lightbox-overlay"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setLightboxIndex(null);
+          }}
+        >
+          <button
+            type="button"
+            className="notif-lightbox-close"
+            aria-label="关闭大图"
+            onClick={() => setLightboxIndex(null)}
+          >
+            <X size={18} />
+          </button>
+
+          {images.length > 1 && (
+            <button
+              type="button"
+              className="notif-lightbox-nav notif-lightbox-nav--prev"
+              aria-label="上一张"
+              onClick={goPrev}
+            >
+              <ChevronLeft size={22} />
+            </button>
+          )}
+
+          <img
+            className="notif-lightbox-img"
+            src={lightboxImage.url}
+            alt={lightboxImage.original_name || '通知图片'}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+          />
+
+          {images.length > 1 && (
+            <button
+              type="button"
+              className="notif-lightbox-nav notif-lightbox-nav--next"
+              aria-label="下一张"
+              onClick={goNext}
+            >
+              <ChevronRight size={22} />
+            </button>
+          )}
+
+          <a
+            className="notif-lightbox-open"
+            href={lightboxImage.url}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <ExternalLink size={14} />
+            新窗口打开
+          </a>
+        </div>
+      )}
     </div>
   );
 }

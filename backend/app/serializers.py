@@ -234,12 +234,54 @@ def hot_score(post: Post, now: datetime | None = None) -> float:
     return engagement / ((age_hours + 2) ** 0.45)
 
 
+def _notification_image_key(item: object) -> str:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        return str(item.get("object_key") or "")
+    return ""
+
+
+def _notification_images_raw(notification: Notification) -> list[dict[str, str]]:
+    images = notification.images
+    if not images:
+        return []
+    result: list[dict[str, str]] = []
+    for item in images:
+        if isinstance(item, str):
+            result.append({"object_key": item, "original_name": "", "mime_type": ""})
+        elif isinstance(item, dict):
+            result.append(
+                {
+                    "object_key": str(item.get("object_key") or ""),
+                    "original_name": str(item.get("original_name") or ""),
+                    "mime_type": str(item.get("mime_type") or ""),
+                }
+            )
+    return result
+
+
+def notification_effective_status(
+    notification: Notification, now: datetime | None = None
+) -> str:
+    now = now or utcnow()
+    if not notification.is_active:
+        return "inactive"
+    if notification.start_at is not None and now < notification.start_at:
+        return "scheduled"
+    if notification.end_at is not None and now >= notification.end_at:
+        return "ended"
+    return "active"
+
+
 def serialize_notification(
     notification: Notification,
     *,
     read_count: int | None = None,
     created_by_name: str | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
+    images = _notification_images_raw(notification)
     return {
         "id": notification.id,
         "title": notification.title,
@@ -250,15 +292,36 @@ def serialize_notification(
         "created_by_name": created_by_name,
         "created_at": iso(notification.created_at),
         "updated_at": iso(notification.updated_at),
+        "start_at": iso(notification.start_at),
+        "end_at": iso(notification.end_at),
+        "effective_status": notification_effective_status(notification, now),
+        "images": [
+            {
+                "object_key": img["object_key"],
+                "url": oss_storage.signed_get_url(img["object_key"]) or "",
+                "original_name": img["original_name"],
+                "mime_type": img["mime_type"],
+            }
+            for img in images
+        ],
         "read_count": int(read_count or 0),
     }
 
 
 def serialize_user_notification(notification: Notification) -> dict[str, Any]:
+    images: list[dict[str, str]] = []
+    for img in _notification_images_raw(notification):
+        url = oss_storage.signed_get_url(img["object_key"]) or ""
+        if not url:
+            continue
+        images.append({"url": url, "original_name": img["original_name"]})
     return {
         "id": notification.id,
         "title": notification.title,
         "content": notification.content,
         "level": notification.level,
         "created_at": iso(notification.created_at),
+        "start_at": iso(notification.start_at),
+        "end_at": iso(notification.end_at),
+        "images": images,
     }

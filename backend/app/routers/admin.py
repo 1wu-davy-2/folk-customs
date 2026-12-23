@@ -7,11 +7,14 @@ from sqlalchemy import delete as sql_delete
 from sqlalchemy.orm import Session, selectinload
 
 from .. import oss_storage
+from ..config import settings
+from ..constants import NOTIFICATION_IMAGE_KEY_RE
 from ..database import get_db
 from ..deps import get_current_admin
 from ..models import Comment, Notification, NotificationRead, Post, PostBookmark, PostLike, User, utcnow
-from ..schemas import NotificationCreateIn, NotificationUpdateIn
+from ..schemas import NotificationCreateIn, NotificationImageIn, NotificationUpdateIn
 from ..serializers import (
+    _notification_image_key,
     serialize_admin_comment,
     serialize_admin_user,
     serialize_notification,
@@ -531,17 +534,48 @@ def admin_get_notification(
     return {"notification": _serialize_admin_notification(db, notification)}
 
 
+def _verify_notification_images(images: list[NotificationImageIn], admin_id: int) -> None:
+    if not images:
+        return
+    for item in images:
+        match = NOTIFICATION_IMAGE_KEY_RE.fullmatch(item.object_key)
+        if match is None or int(match.group(1)) != admin_id:
+            raise HTTPException(status_code=403, detail="不能使用不属于你的图片")
+    if not oss_storage.is_enabled():
+        raise HTTPException(status_code=503, detail="图片上传服务尚未配置")
+    max_mb = settings.oss_max_image_mb
+    for item in images:
+        try:
+            head = oss_storage.head_object(item.object_key)
+        except oss_storage.StorageError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if head is None:
+            raise HTTPException(status_code=400, detail="有图片尚未上传成功，请重新上传")
+        size = int(head.get("size") or 0)
+        if size <= 0:
+            raise HTTPException(status_code=400, detail="图片文件为空，请重新上传")
+        if size > max_mb * 1024 * 1024:
+            raise HTTPException(status_code=400, detail=f"图片超过 {max_mb}MB 限制")
+        content_type = (head.get("content_type") or "").lower()
+        if content_type and not content_type.startswith("image/"):
+            raise HTTPException(status_code=400, detail="图片文件类型不正确")
+
+
 @router.post("/notifications", status_code=status.HTTP_201_CREATED)
 def admin_create_notification(
     payload: NotificationCreateIn,
     db: Session = Depends(get_db),
     current: User = Depends(get_current_admin),
 ):
+    _verify_notification_images(payload.images, current.id)
     notification = Notification(
         title=payload.title,
         content=payload.content,
         level=payload.level,
         is_active=payload.is_active,
+        start_at=payload.start_at,
+        end_at=payload.end_at,
+        images=[item.model_dump() for item in payload.images],
         created_by=current.id,
     )
     db.add(notification)
@@ -555,11 +589,12 @@ def admin_update_notification(
     notification_id: int,
     payload: NotificationUpdateIn,
     db: Session = Depends(get_db),
-    _: User = Depends(get_current_admin),
+    current: User = Depends(get_current_admin),
 ):
     notification = db.get(Notification, notification_id)
     if notification is None:
         raise HTTPException(status_code=404, detail="通知不存在")
+
     if payload.title is not None:
         notification.title = payload.title
     if payload.content is not None:
@@ -568,8 +603,49 @@ def admin_update_notification(
         notification.level = payload.level
     if payload.is_active is not None:
         notification.is_active = payload.is_active
+
+    new_start = notification.start_at
+    new_end = notification.end_at
+    if "start_at" in payload.model_fields_set:
+        new_start = payload.start_at
+    if "end_at" in payload.model_fields_set:
+        new_end = payload.end_at
+    if new_start is not None and new_end is not None and new_end <= new_start:
+        raise HTTPException(status_code=422, detail="结束时间必须晚于开启时间")
+    notification.start_at = new_start
+    notification.end_at = new_end
+
+    old_images = notification.images or []
+    old_keys = {_notification_image_key(item) for item in old_images}
+    retained: dict[str, dict] = {}
+    for item in old_images:
+        key = _notification_image_key(item)
+        if not key:
+            continue
+        if isinstance(item, str):
+            retained[key] = {"object_key": key, "original_name": "", "mime_type": "", "size_bytes": 0}
+        elif isinstance(item, dict):
+            retained[key] = dict(item)
+
+    removed_keys: list[str] = []
+    if "images" in payload.model_fields_set:
+        incoming = payload.images or []
+        new_keys = {item.object_key for item in incoming}
+        removed_keys = [key for key in old_keys if key and key not in new_keys]
+        fresh = [item for item in incoming if item.object_key not in old_keys]
+        _verify_notification_images(fresh, current.id)
+        notification.images = [
+            retained[item.object_key] if item.object_key in retained else item.model_dump()
+            for item in incoming
+        ]
+
     notification.updated_at = utcnow()
     db.commit()
+
+    if removed_keys and oss_storage.is_enabled():
+        for key in removed_keys:
+            oss_storage.delete_object(key)
+
     db.refresh(notification)
     return {"notification": _serialize_admin_notification(db, notification)}
 
@@ -583,9 +659,16 @@ def admin_delete_notification(
     notification = db.get(Notification, notification_id)
     if notification is None:
         raise HTTPException(status_code=404, detail="通知不存在")
+    image_keys = [
+        _notification_image_key(item) for item in (notification.images or [])
+    ]
     db.execute(sql_delete(NotificationRead).where(NotificationRead.notification_id == notification.id))
     db.delete(notification)
     db.commit()
+    if oss_storage.is_enabled():
+        for key in image_keys:
+            if key:
+                oss_storage.delete_object(key)
     return {"ok": True}
 
 

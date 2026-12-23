@@ -9,6 +9,7 @@ from ..config import settings
 from ..constants import (
     IMAGE_MIME_EXT,
     MAX_IMAGES_PER_POST,
+    MAX_NOTIFICATION_IMAGES,
     MAX_VIDEOS_PER_POST,
     VIDEO_MIME_EXT,
 )
@@ -25,6 +26,7 @@ def upload_config():
         "enabled": oss_storage.is_enabled(),
         "max_images": MAX_IMAGES_PER_POST,
         "max_videos": MAX_VIDEOS_PER_POST,
+        "max_notification_images": MAX_NOTIFICATION_IMAGES,
         "max_image_mb": settings.oss_max_image_mb,
         "max_video_mb": settings.oss_max_video_mb,
         "accept": {
@@ -48,7 +50,8 @@ def presign_upload(
     ext_map = IMAGE_MIME_EXT if payload.media_type == "image" else VIDEO_MIME_EXT
     ext = ext_map[payload.content_type]
     now = utcnow()
-    object_key = f"posts/{current.id}/{now:%Y/%m}/{uuid.uuid4().hex}{ext}"
+    prefix = "notifications" if payload.purpose == "notification" else "posts"
+    object_key = f"{prefix}/{current.id}/{now:%Y/%m}/{uuid.uuid4().hex}{ext}"
     try:
         upload_url, headers = oss_storage.presign_put(object_key, payload.content_type)
     except oss_storage.StorageError as exc:
@@ -61,5 +64,6 @@ def presign_upload(
         "expires_in": settings.oss_presign_expire,
         "media_type": payload.media_type,
         "mime_type": payload.content_type,
+        "purpose": payload.purpose,
         "original_name": payload.filename,
     }
